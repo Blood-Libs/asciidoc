@@ -1,0 +1,759 @@
+/// DocBook 5.0 XML exporter producing strictly well-formed XML (`<article>`, `<section>`,
+/// `<title>`, `<simpara>`, `<programlisting>`, `<note>`..`<caution>`, `<informaltable>`).
+namespace asciidoc
+
+/// Appends XML 1.0 escaped text (`&`, `<`, `>`, `"`, `'`) while stripping illegal XML control bytes.
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&apos;")
+        } else if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            // Strip illegal XML 1.0 C0 control characters so fuzz inputs always emit valid XML.
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Sanitizes an identifier to a valid XML NCName for `xml:id` / `linkend`.
+priv fn sanitize_xml_id(id: str) -> str {
+    if id.is_empty() {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(id.len() + 1u64)
+    let first: u8 = id.byte(0u64)
+    if !is_ascii_alpha(first) && first != 95u8 {
+        out.push_byte(95u8)
+    }
+    for i in 0u64..id.len() {
+        let b: u8 = id.byte(i)
+        if is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    bytes_to_str(move out)
+}
+
+/// Writes ` xml:id="..."` attribute for a non-empty `id`.
+priv fn push_xml_id_str(mut out: std.bytes.Bytes, id: str) {
+    let clean: str = sanitize_xml_id(id)
+    if !clean.is_empty() {
+        out.push_str(" xml:id=\"")
+        push_xml_escaped(mut out, clean)
+        out.push_byte(34u8)
+    }
+}
+
+/// Writes optional ` xml:id="..."` attribute.
+priv fn push_xml_id_attr(mut out: std.bytes.Bytes, id_opt: Option<str>) {
+    if id_opt is .Some(id) {
+        push_xml_id_str(mut out, id)
+    }
+}
+
+/// Writes `<title>...</title>` if `meta.title_inlines` is non-empty.
+priv fn push_docbook_title(mut out: std.bytes.Bytes, meta: BlockMeta, doc: Document, opts: DocBookOptions) {
+    if !meta.title_inlines.is_empty() {
+        out.push_str("<title>")
+        render_inlines_docbook(mut out, meta.title_inlines, doc, opts, 0u64)
+        out.push_str("</title>\n")
+    }
+}
+
+/// Looks up a [[FootnoteDef]] by 1-based number.
+priv fn find_footnote_def(doc: Document, number: u64) -> Option<FootnoteDef> {
+    for f in doc.footnotes {
+        if f.number == number {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+/// Renders a list of [[Inline]] nodes to DocBook 5 XML.
+priv fn render_inlines_docbook(
+    mut out: std.bytes.Bytes,
+    inlines: Vec<Inline>,
+    doc: Document,
+    opts: DocBookOptions,
+    depth: u64,
+) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    for inl in inlines {
+        match inl {
+            .Text(s) => push_xml_escaped(mut out, s),
+            .HardBreak => out.push_str("<?asciidoc-br?>\n"),
+            .SoftBreak => out.push_byte(10u8),
+            .Passthrough { raw, escape_html } => {
+                if !escape_html && opts.allow_passthrough {
+                    out.push_str(raw)
+                } else {
+                    push_xml_escaped(mut out, raw)
+                }
+            }
+            .Formatted { kind, id, roles, children } => {
+                match kind {
+                    .Strong => {
+                        out.push_str("<emphasis role=\"strong\"")
+                        push_xml_id_attr(mut out, id)
+                        out.push_byte(62u8)
+                        render_inlines_docbook(mut out, children, doc, opts, depth + 1u64)
+                        out.push_str("</emphasis>")
+                    }
+                    .Emphasis => {
+                        out.push_str("<emphasis")
+                        push_xml_id_attr(mut out, id)
+                        out.push_byte(62u8)
+                        render_inlines_docbook(mut out, children, doc, opts, depth + 1u64)
+                        out.push_str("</emphasis>")
+                    }
+                    .Monospace => {
+                        out.push_str("<literal")
+                        push_xml_id_attr(mut out, id)
+                        out.push_byte(62u8)
+                        render_inlines_docbook(mut out, children, doc, opts, depth + 1u64)
+                        out.push_str("</literal>")
+                    }
+                    .Mark | .Span => {
+                        out.push_str("<phrase")
+                        push_xml_id_attr(mut out, id)
+                        if !roles.is_empty() {
+                            out.push_str(" role=\"")
+                            for ri in 0u64..roles.len() {
+                                if ri > 0u64 { out.push_byte(32u8) }
+                                push_xml_escaped(mut out, roles[ri])
+                            }
+                            out.push_byte(34u8)
+                        } else if kind == .Mark {
+                            out.push_str(" role=\"mark\"")
+                        }
+                        out.push_byte(62u8)
+                        render_inlines_docbook(mut out, children, doc, opts, depth + 1u64)
+                        out.push_str("</phrase>")
+                    }
+                    .Superscript => {
+                        out.push_str("<superscript>")
+                        render_inlines_docbook(mut out, children, doc, opts, depth + 1u64)
+                        out.push_str("</superscript>")
+                    }
+                    .Subscript => {
+                        out.push_str("<subscript>")
+                        render_inlines_docbook(mut out, children, doc, opts, depth + 1u64)
+                        out.push_str("</subscript>")
+                    }
+                }
+            }
+            .Link { target, label, is_mailto: _, new_window: _, roles: _ } => {
+                out.push_str("<link xl:href=\"")
+                push_xml_escaped(mut out, target)
+                out.push_str("\">")
+                render_inlines_docbook(mut out, label, doc, opts, depth + 1u64)
+                out.push_str("</link>")
+            }
+            .InlineImage { target, alt, width, height, roles: _ } => {
+                out.push_str("<inlinemediaobject><imageobject><imagedata fileref=\"")
+                push_xml_escaped(mut out, target)
+                out.push_byte(34u8)
+                if width is .Some(w) {
+                    out.push_str(" contentwidth=\"")
+                    push_xml_escaped(mut out, w)
+                    out.push_byte(34u8)
+                }
+                if height is .Some(h) {
+                    out.push_str(" contentdepth=\"")
+                    push_xml_escaped(mut out, h)
+                    out.push_byte(34u8)
+                }
+                out.push_str("/></imageobject><textobject><phrase>")
+                push_xml_escaped(mut out, alt)
+                out.push_str("</phrase></textobject></inlinemediaobject>")
+            }
+            .Xref { target, label, resolved_label: _ } => {
+                let raw_id: str = if target.starts_with("#") {
+                    safe_slice(target, 1u64, target.len())
+                } else {
+                    target.clone()
+                }
+                let clean_id: str = sanitize_xml_id(raw_id)
+                match label {
+                    .Some(ls) => {
+                        out.push_str("<link linkend=\"")
+                        push_xml_escaped(mut out, clean_id)
+                        out.push_str("\">")
+                        render_inlines_docbook(mut out, ls, doc, opts, depth + 1u64)
+                        out.push_str("</link>")
+                    }
+                    .None => {
+                        out.push_str("<xref linkend=\"")
+                        push_xml_escaped(mut out, clean_id)
+                        out.push_str("\"/>")
+                    }
+                }
+            }
+            .Anchor { id, reftext: _ } => {
+                let clean: str = sanitize_xml_id(id)
+                if !clean.is_empty() {
+                    out.push_str("<anchor xml:id=\"")
+                    push_xml_escaped(mut out, clean)
+                    out.push_str("\"/>")
+                }
+            }
+            .FootnoteRef { number, id, is_backref } => {
+                let fn_xml_id: str = match id {
+                    .Some(fid) => sanitize_xml_id(fid),
+                    .None => "_footnote_${u64_to_str(number)}",
+                }
+                if is_backref {
+                    out.push_str("<footnoteref linkend=\"")
+                    push_xml_escaped(mut out, fn_xml_id)
+                    out.push_str("\"/>")
+                } else {
+                    out.push_str("<footnote xml:id=\"")
+                    push_xml_escaped(mut out, fn_xml_id)
+                    out.push_str("\"><simpara>")
+                    if find_footnote_def(doc, number) is .Some(fdef) {
+                        render_inlines_docbook(mut out, fdef.inlines, doc, opts, depth + 1u64)
+                    }
+                    out.push_str("</simpara></footnote>")
+                }
+            }
+            .Kbd { keys } => {
+                if keys.len() <= 1u64 {
+                    out.push_str("<keycap>")
+                    if !keys.is_empty() {
+                        push_xml_escaped(mut out, keys[0u64])
+                    }
+                    out.push_str("</keycap>")
+                } else {
+                    out.push_str("<keycombo>")
+                    for k in keys {
+                        out.push_str("<keycap>")
+                        push_xml_escaped(mut out, k)
+                        out.push_str("</keycap>")
+                    }
+                    out.push_str("</keycombo>")
+                }
+            }
+            .Button { label } => {
+                out.push_str("<guibutton>")
+                push_xml_escaped(mut out, label)
+                out.push_str("</guibutton>")
+            }
+            .Menu { root, items } => {
+                if items.is_empty() {
+                    out.push_str("<guimenu>")
+                    push_xml_escaped(mut out, root)
+                    out.push_str("</guimenu>")
+                } else {
+                    out.push_str("<menuchoice><guimenu>")
+                    push_xml_escaped(mut out, root)
+                    out.push_str("</guimenu>")
+                    for ii in 0u64..items.len() {
+                        let tag: str = if ii + 1u64 == items.len() { "guimenuitem" } else { "guisubmenu" }
+                        out.push_byte(60u8)
+                        out.push_str(tag)
+                        out.push_byte(62u8)
+                        push_xml_escaped(mut out, items[ii])
+                        out.push_str("</")
+                        out.push_str(tag)
+                        out.push_byte(62u8)
+                    }
+                    out.push_str("</menuchoice>")
+                }
+            }
+            .CalloutRef { number } => {
+                out.push_str("<co xml:id=\"CO-")
+                out.push_u64(number)
+                out.push_str("\"/>")
+            }
+        }
+    }
+}
+
+/// Renders a DocBook 5 table row (`<row><entry ...>...</entry></row>`).
+priv fn render_table_row_docbook(
+    mut out: std.bytes.Bytes,
+    row: TableRow,
+    doc: Document,
+    opts: DocBookOptions,
+    depth: u64,
+) {
+    out.push_str("<row>\n")
+    let col_pos: u64 = 1u64
+    for cell in row.cells {
+        out.push_str("<entry align=\"")
+        out.push_str(cell.halign.as_str())
+        out.push_str("\" valign=\"")
+        out.push_str(cell.valign.as_str())
+        out.push_byte(34u8)
+        if cell.colspan > 1u64 {
+            out.push_str(" namest=\"col_")
+            out.push_u64(col_pos)
+            out.push_str("\" nameend=\"col_")
+            out.push_u64(col_pos + cell.colspan - 1u64)
+            out.push_byte(34u8)
+        }
+        if cell.rowspan > 1u64 {
+            out.push_str(" morerows=\"")
+            out.push_u64(cell.rowspan - 1u64)
+            out.push_byte(34u8)
+        }
+        out.push_byte(62u8)
+        match cell.style {
+            .AsciiDoc => {
+                render_blocks_docbook(mut out, cell.blocks, doc, opts, depth + 1u64)
+            }
+            .Literal => {
+                out.push_str("<literallayout class=\"monospaced\">")
+                push_xml_escaped(mut out, cell.raw)
+                out.push_str("</literallayout>")
+            }
+            .Monospace => {
+                out.push_str("<simpara><literal>")
+                render_inlines_docbook(mut out, cell.inlines, doc, opts, 0u64)
+                out.push_str("</literal></simpara>")
+            }
+            .Strong => {
+                out.push_str("<simpara><emphasis role=\"strong\">")
+                render_inlines_docbook(mut out, cell.inlines, doc, opts, 0u64)
+                out.push_str("</emphasis></simpara>")
+            }
+            .Emphasis => {
+                out.push_str("<simpara><emphasis>")
+                render_inlines_docbook(mut out, cell.inlines, doc, opts, 0u64)
+                out.push_str("</emphasis></simpara>")
+            }
+            .Header | .Default => {
+                out.push_str("<simpara>")
+                render_inlines_docbook(mut out, cell.inlines, doc, opts, 0u64)
+                out.push_str("</simpara>")
+            }
+        }
+        out.push_str("</entry>\n")
+        col_pos += cell.colspan
+    }
+    out.push_str("</row>\n")
+}
+
+/// Renders one [[Block]] AST node to DocBook 5 XML.
+priv fn render_block_docbook(mut out: std.bytes.Bytes, blk: Block, doc: Document, opts: DocBookOptions, depth: u64) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    match blk {
+        .Section(sec) => {
+            out.push_str("<section")
+            if !sec.id.is_empty() {
+                push_xml_id_str(mut out, sec.id)
+            }
+            out.push_str(">\n<title>")
+            render_inlines_docbook(mut out, sec.title_inlines, doc, opts, 0u64)
+            out.push_str("</title>\n")
+            render_blocks_docbook(mut out, sec.blocks, doc, opts, depth + 1u64)
+            out.push_str("</section>\n")
+        }
+        .DiscreteHeading { level: _, id, meta: _, title: _, title_inlines } => {
+            out.push_str("<bridgehead")
+            if !id.is_empty() {
+                push_xml_id_str(mut out, id)
+            }
+            out.push_str(" renderas=\"sect2\">")
+            render_inlines_docbook(mut out, title_inlines, doc, opts, 0u64)
+            out.push_str("</bridgehead>\n")
+        }
+        .Paragraph { meta, inlines } => {
+            if !meta.title_inlines.is_empty() {
+                out.push_str("<formalpara")
+                push_xml_id_attr(mut out, meta.id)
+                out.push_str(">\n<title>")
+                render_inlines_docbook(mut out, meta.title_inlines, doc, opts, 0u64)
+                out.push_str("</title>\n<para>")
+                render_inlines_docbook(mut out, inlines, doc, opts, 0u64)
+                out.push_str("</para>\n</formalpara>\n")
+            } else {
+                out.push_str("<simpara")
+                push_xml_id_attr(mut out, meta.id)
+                out.push_byte(62u8)
+                render_inlines_docbook(mut out, inlines, doc, opts, 0u64)
+                out.push_str("</simpara>\n")
+            }
+        }
+        .Listing { meta, language, raw: _, lines } => {
+            let has_title: bool = !meta.title_inlines.is_empty()
+            if has_title {
+                out.push_str("<formalpara>\n<title>")
+                render_inlines_docbook(mut out, meta.title_inlines, doc, opts, 0u64)
+                out.push_str("</title>\n<para>\n")
+            }
+            out.push_str("<programlisting")
+            push_xml_id_attr(mut out, meta.id)
+            if language is .Some(lang) {
+                out.push_str(" language=\"")
+                push_xml_escaped(mut out, lang)
+                out.push_byte(34u8)
+            }
+            out.push_str(" linenumbering=\"unnumbered\">")
+            for li in 0u64..lines.len() {
+                if li > 0u64 {
+                    out.push_byte(10u8)
+                }
+                push_xml_escaped(mut out, lines[li].text)
+                for cn in lines[li].callouts {
+                    out.push_str(" <co xml:id=\"CO-")
+                    out.push_u64(cn)
+                    out.push_str("\"/>")
+                }
+            }
+            out.push_str("</programlisting>\n")
+            if has_title {
+                out.push_str("</para>\n</formalpara>\n")
+            }
+        }
+        .Literal { meta, raw } => {
+            out.push_str("<literallayout")
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(" class=\"monospaced\">")
+            push_xml_escaped(mut out, raw)
+            out.push_str("</literallayout>\n")
+        }
+        .Example { meta, collapsible: _, open: _, blocks } => {
+            let tag: str = if !meta.title_inlines.is_empty() { "example" } else { "informalexample" }
+            out.push_byte(60u8)
+            out.push_str(tag)
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(">\n")
+            push_docbook_title(mut out, meta, doc, opts)
+            render_blocks_docbook(mut out, blocks, doc, opts, depth + 1u64)
+            out.push_str("</")
+            out.push_str(tag)
+            out.push_str(">\n")
+        }
+        .Sidebar { meta, blocks } => {
+            out.push_str("<sidebar")
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(">\n")
+            push_docbook_title(mut out, meta, doc, opts)
+            render_blocks_docbook(mut out, blocks, doc, opts, depth + 1u64)
+            out.push_str("</sidebar>\n")
+        }
+        .Quote { meta, attribution, citetitle, blocks } => {
+            out.push_str("<blockquote")
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(">\n")
+            push_docbook_title(mut out, meta, doc, opts)
+            if attribution.is_some() || citetitle.is_some() {
+                out.push_str("<attribution>")
+                if attribution is .Some(a) {
+                    push_xml_escaped(mut out, a)
+                }
+                if citetitle is .Some(c) {
+                    if attribution.is_some() {
+                        out.push_byte(32u8)
+                    }
+                    out.push_str("<citetitle>")
+                    push_xml_escaped(mut out, c)
+                    out.push_str("</citetitle>")
+                }
+                out.push_str("</attribution>\n")
+            }
+            render_blocks_docbook(mut out, blocks, doc, opts, depth + 1u64)
+            out.push_str("</blockquote>\n")
+        }
+        .Verse { meta, attribution, citetitle, inlines } => {
+            out.push_str("<blockquote")
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(">\n")
+            push_docbook_title(mut out, meta, doc, opts)
+            if attribution.is_some() || citetitle.is_some() {
+                out.push_str("<attribution>")
+                if attribution is .Some(a) {
+                    push_xml_escaped(mut out, a)
+                }
+                if citetitle is .Some(c) {
+                    if attribution.is_some() { out.push_byte(32u8) }
+                    out.push_str("<citetitle>")
+                    push_xml_escaped(mut out, c)
+                    out.push_str("</citetitle>")
+                }
+                out.push_str("</attribution>\n")
+            }
+            out.push_str("<literallayout>")
+            render_inlines_docbook(mut out, inlines, doc, opts, 0u64)
+            out.push_str("</literallayout>\n</blockquote>\n")
+        }
+        .Open { meta: _, blocks } => {
+            render_blocks_docbook(mut out, blocks, doc, opts, depth + 1u64)
+        }
+        .Passthrough { meta: _, raw } => {
+            if opts.allow_passthrough {
+                out.push_str(raw)
+                out.push_byte(10u8)
+            } else {
+                out.push_str("<simpara>")
+                push_xml_escaped(mut out, raw)
+                out.push_str("</simpara>\n")
+            }
+        }
+        .Admonition { kind, meta, blocks } => {
+            let tag: str = kind.class_name()
+            out.push_byte(60u8)
+            out.push_str(tag)
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(">\n")
+            push_docbook_title(mut out, meta, doc, opts)
+            render_blocks_docbook(mut out, blocks, doc, opts, depth + 1u64)
+            out.push_str("</")
+            out.push_str(tag)
+            out.push_str(">\n")
+        }
+        .List { kind, meta, items } => {
+            match kind {
+                .Unordered => {
+                    out.push_str("<itemizedlist")
+                    push_xml_id_attr(mut out, meta.id)
+                    out.push_str(">\n")
+                    push_docbook_title(mut out, meta, doc, opts)
+                    for it in items {
+                        out.push_str("<listitem>\n<simpara>")
+                        match it.check {
+                            .Checked => out.push_str("&#10003; "),
+                            .Unchecked => out.push_str("&#10063; "),
+                            .None => {}
+                        }
+                        render_inlines_docbook(mut out, it.text, doc, opts, 0u64)
+                        out.push_str("</simpara>\n")
+                        render_blocks_docbook(mut out, it.blocks, doc, opts, depth + 1u64)
+                        out.push_str("</listitem>\n")
+                    }
+                    out.push_str("</itemizedlist>\n")
+                }
+                .Ordered { style, start: _ } => {
+                    out.push_str("<orderedlist")
+                    push_xml_id_attr(mut out, meta.id)
+                    out.push_str(" numeration=\"")
+                    out.push_str(style.class_name())
+                    out.push_str("\">\n")
+                    push_docbook_title(mut out, meta, doc, opts)
+                    for it in items {
+                        out.push_str("<listitem>\n<simpara>")
+                        render_inlines_docbook(mut out, it.text, doc, opts, 0u64)
+                        out.push_str("</simpara>\n")
+                        render_blocks_docbook(mut out, it.blocks, doc, opts, depth + 1u64)
+                        out.push_str("</listitem>\n")
+                    }
+                    out.push_str("</orderedlist>\n")
+                }
+            }
+        }
+        .DescriptionList { meta, items } => {
+            out.push_str("<variablelist")
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(">\n")
+            push_docbook_title(mut out, meta, doc, opts)
+            for it in items {
+                out.push_str("<varlistentry>\n")
+                for term in it.terms {
+                    out.push_str("<term>")
+                    render_inlines_docbook(mut out, term, doc, opts, 0u64)
+                    out.push_str("</term>\n")
+                }
+                out.push_str("<listitem>\n")
+                if !it.principal.is_empty() {
+                    out.push_str("<simpara>")
+                    render_inlines_docbook(mut out, it.principal, doc, opts, 0u64)
+                    out.push_str("</simpara>\n")
+                }
+                render_blocks_docbook(mut out, it.blocks, doc, opts, depth + 1u64)
+                out.push_str("</listitem>\n</varlistentry>\n")
+            }
+            out.push_str("</variablelist>\n")
+        }
+        .CalloutList { meta, items } => {
+            out.push_str("<calloutlist")
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(">\n")
+            push_docbook_title(mut out, meta, doc, opts)
+            for it in items {
+                out.push_str("<callout arearefs=\"CO-")
+                out.push_u64(it.number)
+                out.push_str("\">\n<para>")
+                render_inlines_docbook(mut out, it.text, doc, opts, 0u64)
+                out.push_str("</para>\n")
+                render_blocks_docbook(mut out, it.blocks, doc, opts, depth + 1u64)
+                out.push_str("</callout>\n")
+            }
+            out.push_str("</calloutlist>\n")
+        }
+        .Table(tbl) => {
+            let has_title: bool = !tbl.meta.title_inlines.is_empty()
+            let tag: str = if has_title { "table" } else { "informaltable" }
+            out.push_byte(60u8)
+            out.push_str(tag)
+            push_xml_id_attr(mut out, tbl.meta.id)
+            out.push_str(" frame=\"all\" rowsep=\"1\" colsep=\"1\">\n")
+            if has_title {
+                push_docbook_title(mut out, tbl.meta, doc, opts)
+            }
+            let ncols: u64 = if tbl.columns.is_empty() { 1u64 } else { tbl.columns.len() }
+            out.push_str("<tgroup cols=\"")
+            out.push_u64(ncols)
+            out.push_str("\">\n")
+            for ci in 0u64..tbl.columns.len() {
+                out.push_str("<colspec colname=\"col_")
+                out.push_u64(ci + 1u64)
+                out.push_str("\" colwidth=\"")
+                out.push_u64(tbl.columns[ci].width)
+                out.push_str("*\"/>\n")
+            }
+            if !tbl.head.is_empty() {
+                out.push_str("<thead>\n")
+                for r in tbl.head {
+                    render_table_row_docbook(mut out, r, doc, opts, depth)
+                }
+                out.push_str("</thead>\n")
+            }
+            if !tbl.foot.is_empty() {
+                out.push_str("<tfoot>\n")
+                for r in tbl.foot {
+                    render_table_row_docbook(mut out, r, doc, opts, depth)
+                }
+                out.push_str("</tfoot>\n")
+            }
+            out.push_str("<tbody>\n")
+            for r in tbl.body {
+                render_table_row_docbook(mut out, r, doc, opts, depth)
+            }
+            out.push_str("</tbody>\n</tgroup>\n</")
+            out.push_str(tag)
+            out.push_str(">\n")
+        }
+        .BlockImage { meta, target, alt, width, height, link: _ } => {
+            let has_title: bool = !meta.title_inlines.is_empty()
+            let tag: str = if has_title { "figure" } else { "informalfigure" }
+            out.push_byte(60u8)
+            out.push_str(tag)
+            push_xml_id_attr(mut out, meta.id)
+            out.push_str(">\n")
+            if has_title {
+                push_docbook_title(mut out, meta, doc, opts)
+            }
+            out.push_str("<mediaobject><imageobject><imagedata fileref=\"")
+            push_xml_escaped(mut out, target)
+            out.push_byte(34u8)
+            if width is .Some(w) {
+                out.push_str(" contentwidth=\"")
+                push_xml_escaped(mut out, w)
+                out.push_byte(34u8)
+            }
+            if height is .Some(h) {
+                out.push_str(" contentdepth=\"")
+                push_xml_escaped(mut out, h)
+                out.push_byte(34u8)
+            }
+            out.push_str("/></imageobject><textobject><phrase>")
+            push_xml_escaped(mut out, alt)
+            out.push_str("</phrase></textobject></mediaobject>\n</")
+            out.push_str(tag)
+            out.push_str(">\n")
+        }
+        .BlockMacro { meta: _, name: _, target: _, attr_text: _ } => {}
+        .ThematicBreak { meta: _ } => {
+            out.push_str("<simpara><?asciidoc-hr?></simpara>\n")
+        }
+        .PageBreak { meta: _ } => {
+            out.push_str("<simpara><?asciidoc-pagebreak?></simpara>\n")
+        }
+    }
+}
+
+/// Renders a list of blocks to DocBook 5 XML.
+priv fn render_blocks_docbook(mut out: std.bytes.Bytes, blocks: Vec<Block>, doc: Document, opts: DocBookOptions, depth: u64) {
+    for blk in blocks {
+        render_block_docbook(mut out, blk, doc, opts, depth)
+    }
+}
+
+/// Converts a parsed [[Document]] to well-formed DocBook 5.0 XML using `opts`.
+pub fn document_to_docbook_with_options(doc: Document, opts: DocBookOptions) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    if opts.xml_declaration {
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    }
+    out.push_str("<article xmlns=\"http://docbook.org/ns/docbook\" xmlns:xl=\"http://www.w3.org/1999/xlink\" version=\"5.0\">\n")
+    out.push_str("<info>\n")
+    match doc.header {
+        .Some(h) => {
+            out.push_str("<title>")
+            render_inlines_docbook(mut out, h.title_inlines, doc, opts, 0u64)
+            out.push_str("</title>\n")
+            for a in h.authors {
+                out.push_str("<author>\n<personname>")
+                out.push_str("<firstname>")
+                push_xml_escaped(mut out, a.first)
+                out.push_str("</firstname>")
+                if !a.middle.is_empty() {
+                    out.push_str("<othername>")
+                    push_xml_escaped(mut out, a.middle)
+                    out.push_str("</othername>")
+                }
+                if !a.last.is_empty() {
+                    out.push_str("<surname>")
+                    push_xml_escaped(mut out, a.last)
+                    out.push_str("</surname>")
+                }
+                out.push_str("</personname>\n")
+                if a.email is .Some(em) {
+                    out.push_str("<email>")
+                    push_xml_escaped(mut out, em)
+                    out.push_str("</email>\n")
+                }
+                out.push_str("</author>\n")
+            }
+            if h.revision is .Some(rev) {
+                out.push_str("<revhistory>\n<revision>\n")
+                if !rev.number.is_empty() {
+                    out.push_str("<revnumber>")
+                    push_xml_escaped(mut out, rev.number)
+                    out.push_str("</revnumber>\n")
+                }
+                if rev.date is .Some(d) {
+                    out.push_str("<date>")
+                    push_xml_escaped(mut out, d)
+                    out.push_str("</date>\n")
+                }
+                if rev.remark is .Some(r) {
+                    out.push_str("<revremark>")
+                    push_xml_escaped(mut out, r)
+                    out.push_str("</revremark>\n")
+                }
+                out.push_str("</revision>\n</revhistory>\n")
+            }
+        }
+        .None => {
+            out.push_str("<title>Untitled</title>\n")
+        }
+    }
+    out.push_str("</info>\n")
+    render_blocks_docbook(mut out, doc.blocks, doc, opts, 0u64)
+    out.push_str("</article>\n")
+    bytes_to_str(move out)
+}
+
+/// Converts a parsed [[Document]] to DocBook 5.0 XML using default [[DocBookOptions]].
+pub fn document_to_docbook(doc: Document) -> str {
+    document_to_docbook_with_options(doc, DocBookOptions.default())
+}

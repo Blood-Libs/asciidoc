@@ -1,0 +1,489 @@
+/// Core configuration options, diagnostics, in-memory include resolver, and pure byte/string helpers.
+namespace asciidoc
+
+/// Default maximum nesting depth for recursive block, inline, and conditional structures.
+pub const MAX_DEPTH: u64 = 64u64
+
+/// Default maximum depth for nested attribute reference expansion (`{a}` -> `{b}` -> ...).
+pub const MAX_ATTR_EXPANSION_DEPTH: u64 = 16u64
+
+/// Default maximum depth for nested in-memory `include::` directives.
+pub const MAX_INCLUDE_DEPTH: u64 = 16u64
+
+/// Deterministic 128-bit SipHash-1-3 key for pure (`caps: []`) `std.SecureMap` instances.
+priv const DETERMINISTIC_SIP_KEY: [u8; 16] = [
+    0x61u8, 0x73u8, 0x63u8, 0x69u8,
+    0x69u8, 0x64u8, 0x6fu8, 0x63u8,
+    0x2du8, 0x62u8, 0x6cu8, 0x6fu8,
+    0x6fu8, 0x64u8, 0x39u8, 0x35u8,
+]
+
+/// Category of a non-fatal parser/preprocessor diagnostic.
+@derive(Copy, Eq, Show)
+pub enum DiagnosticKind {
+    AttributeCycle,
+    MaxDepthExceeded,
+    UnterminatedConditional,
+    UnexpectedEndif,
+    IncludeNotFound,
+    IncludeCycle,
+    InvalidIfeval,
+    UnterminatedBlock,
+}
+
+/// Non-fatal diagnostic recorded during preprocessing or parsing.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub kind: DiagnosticKind,
+    pub line: u64,
+    pub message: str,
+}
+
+/// Creates a [[Diagnostic]] record.
+pub fn Diagnostic.new(kind: DiagnosticKind, line: u64, message: str) -> Diagnostic {
+    Diagnostic { kind, line, message: message.clone() }
+}
+
+/// A key-value attribute pair.
+@derive(Eq, Show)
+pub struct AttrPair {
+    pub name: str,
+    pub value: str,
+}
+
+/// Creates an [[AttrPair]].
+pub fn AttrPair.new(name: str, value: str) -> AttrPair {
+    AttrPair { name: name.clone(), value: value.clone() }
+}
+
+/// Pure in-memory virtual file resolver for `include::target[]` directives (`caps: []`, zero OS I/O).
+pub struct MemoryResolver {
+    priv files: std.SecureMap<str, str>,
+}
+
+/// Creates an empty [[MemoryResolver]].
+pub fn MemoryResolver.new() -> MemoryResolver {
+    MemoryResolver { files: new_secure_map() }
+}
+
+/// Registers an in-memory virtual file `path` -> `content`.
+pub fn MemoryResolver.insert(mut r: MemoryResolver, move path: str, move content: str) {
+    r.files.insert(move path, move content)
+}
+
+/// Looks up `path` in the virtual resolver.
+pub fn MemoryResolver.get(r: MemoryResolver, path: str) -> Option<str> {
+    r.files.get_cloned_str(path)
+}
+
+/// Returns `true` if `path` is registered in `r`.
+pub fn MemoryResolver.contains(r: MemoryResolver, path: str) -> bool {
+    r.files.contains_str(path)
+}
+
+/// Returns the number of virtual files registered in `r`.
+pub fn MemoryResolver.len(r: MemoryResolver) -> u64 {
+    r.files.len()
+}
+
+/// Options controlling AsciiDoc preprocessing and parsing.
+pub struct ParseOptions {
+    /// Maximum container/inline/conditional nesting depth (default `64`, clamped to `>= 1`).
+    pub max_depth: u64 = 64u64,
+    /// Maximum recursive attribute expansion depth (default `16`, clamped to `>= 1`).
+    pub max_attr_depth: u64 = 16u64,
+    /// Enable AsciiDoc typographic replacements (`(C)`, `--`, `...`, `->`, `=>`, etc.).
+    pub smart_replacements: bool = true,
+    /// Automatically generate section IDs when `:sectids:` is enabled.
+    pub auto_section_ids: bool = true,
+    /// Initial document attributes injected before parsing (like CLI `-a name=value`).
+    pub initial_attributes: Vec<AttrPair> = [],
+    /// Optional pure in-memory resolver for `include::` directives (default `.None`).
+    pub resolver: Option<MemoryResolver> = .None,
+}
+
+/// Returns the default [[ParseOptions]].
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        max_depth: MAX_DEPTH,
+        max_attr_depth: MAX_ATTR_EXPANSION_DEPTH,
+        smart_replacements: true,
+        auto_section_ids: true,
+        initial_attributes: [],
+        resolver: .None,
+    }
+}
+
+/// Returns the clamped effective maximum nesting depth (`>= 1`).
+pub fn ParseOptions.effective_max_depth(opts: ParseOptions) -> u64 {
+    if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
+}
+
+/// Returns the clamped effective maximum attribute expansion depth (`>= 1`).
+pub fn ParseOptions.effective_max_attr_depth(opts: ParseOptions) -> u64 {
+    if opts.max_attr_depth == 0u64 { 1u64 } else { opts.max_attr_depth }
+}
+
+/// Controls whether HTML5 export emits a Table of Contents.
+@derive(Copy, Eq, Show)
+pub enum TocMode {
+    /// Emit TOC when `:toc:` document attribute is set.
+    Auto,
+    /// Always emit TOC when the document contains at least one section.
+    Always,
+    /// Never emit TOC.
+    Never,
+}
+
+/// Options controlling HTML5 rendering.
+@derive(Copy, Eq, Show)
+pub struct HtmlOptions {
+    /// Emit a complete standalone `<!DOCTYPE html>` document instead of an HTML fragment.
+    pub standalone: bool = false,
+    /// Emit raw passthrough blocks (`++++`) and inline passthrough (`+++`, `pass:[]`) verbatim.
+    /// Set to `false` (via [[HtmlOptions.safe]]) to strictly HTML-escape all passthrough content.
+    pub allow_passthrough: bool = true,
+    /// Reject dangerous URI schemes (`javascript:`, `vbscript:`, `data:text/html`) in links/images.
+    pub sanitize_urls: bool = true,
+    /// Table of Contents generation mode.
+    pub toc: TocMode = TocMode.Auto,
+    /// Render the document header (`<h1>` title, authors, revision) when present.
+    pub show_header: bool = true,
+}
+
+/// Returns the default [[HtmlOptions]] (fragment mode, URL sanitization on, TOC auto).
+pub fn HtmlOptions.default() -> HtmlOptions {
+    HtmlOptions {
+        standalone: false,
+        allow_passthrough: true,
+        sanitize_urls: true,
+        toc: TocMode.Auto,
+        show_header: true,
+    }
+}
+
+/// Returns hardened [[HtmlOptions]] with raw passthrough disabled and URL sanitization enabled.
+pub fn HtmlOptions.safe() -> HtmlOptions {
+    HtmlOptions {
+        standalone: false,
+        allow_passthrough: false,
+        sanitize_urls: true,
+        toc: TocMode.Auto,
+        show_header: true,
+    }
+}
+
+/// Returns standalone HTML5 document [[HtmlOptions]].
+pub fn HtmlOptions.standalone() -> HtmlOptions {
+    HtmlOptions {
+        standalone: true,
+        allow_passthrough: true,
+        sanitize_urls: true,
+        toc: TocMode.Auto,
+        show_header: true,
+    }
+}
+
+/// Options controlling DocBook 5 XML export.
+@derive(Copy, Eq, Show)
+pub struct DocBookOptions {
+    /// Prefix output with `<?xml version="1.0" encoding="UTF-8"?>`.
+    pub xml_declaration: bool = true,
+    /// Emit raw passthrough blocks/inlines verbatim instead of XML-escaping them.
+    pub allow_passthrough: bool = false,
+}
+
+/// Returns the default [[DocBookOptions]].
+pub fn DocBookOptions.default() -> DocBookOptions {
+    DocBookOptions {
+        xml_declaration: true,
+        allow_passthrough: false,
+    }
+}
+
+/// Pure deterministic `std.SecureMap` constructor (HashDoS-safe, `caps: []`).
+priv fn new_secure_map<V>() -> std.SecureMap<str, V> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(DETERMINISTIC_SIP_KEY))
+}
+
+/// Converts a `std.bytes.Bytes` buffer into an owned UTF-8 `str` without ever trapping.
+priv fn bytes_to_str(move b: std.bytes.Bytes) -> str {
+    if b.is_empty() {
+        return ""
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Safely extracts `s[start..end]` as an owned `str` without trapping on UTF-8 boundaries.
+priv fn safe_slice(s: str, start: u64, end: u64) -> str {
+    let n: u64 = s.len()
+    let a: u64 = if start > n { n } else { start }
+    let b: u64 = if end > n { n } else { end }
+    if a >= b {
+        return ""
+    }
+    if s.is_char_boundary(a) && s.is_char_boundary(b) {
+        let v: view str = s[a..b]
+        return v.to_owned()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str(move out)
+}
+
+/// Normalizes `\r\n` and standalone `\r` line endings into `\n`.
+priv fn normalize_newlines(src: str) -> str {
+    let n: u64 = src.len()
+    let has_cr: bool = for i in 0u64..n {
+        if src.byte(i) == 13u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cr {
+        return src.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == 13u8 {
+            out.push_byte(10u8)
+            if i + 1u64 < n && src.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    bytes_to_str(move out)
+}
+
+/// Splits a `\n`-normalized string into lines (preserving empty lines; omits a sole trailing empty
+/// element after a final `\n` so `"a\n"` yields `["a"]` and `""` yields `[]`).
+priv fn split_lines(src: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return lines
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 10u8 {
+            lines.push(safe_slice(src, start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        lines.push(safe_slice(src, start, n))
+    }
+    lines
+}
+
+/// Returns `true` if `b` is an ASCII space or tab (`' '` or `'\t'`).
+priv fn is_ascii_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Returns `true` if `b` is ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Returns `true` if `b` is an ASCII letter (`A-Z` or `a-z`).
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Returns `true` if `b` is an ASCII digit (`0-9`).
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Returns `true` if `b` is an ASCII alphanumeric character.
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// Returns `true` if `b` is an ASCII word character (`[A-Za-z0-9_]`).
+priv fn is_ascii_word(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95u8
+}
+
+/// Lowercases an ASCII byte.
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Returns an ASCII-lowercased copy of `s`.
+priv fn to_ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(to_ascii_lower_byte(s.byte(i)))
+    }
+    bytes_to_str(move out)
+}
+
+/// Trims leading ASCII spaces/tabs/newlines from `s`.
+priv fn trim_start_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    safe_slice(s, i, n)
+}
+
+/// Trims trailing ASCII spaces/tabs/newlines from `s`.
+priv fn trim_end_ascii(s: str) -> str {
+    let i: u64 = s.len()
+    while i > 0u64 && is_ascii_ws(s.byte(i - 1u64)) {
+        i -= 1u64
+    }
+    safe_slice(s, 0u64, i)
+}
+
+/// Trims both leading and trailing ASCII whitespace from `s`.
+priv fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let a: u64 = 0u64
+    while a < n && is_ascii_ws(s.byte(a)) {
+        a += 1u64
+    }
+    let b: u64 = n
+    while b > a && is_ascii_ws(s.byte(b - 1u64)) {
+        b -= 1u64
+    }
+    safe_slice(s, a, b)
+}
+
+/// Returns `true` if `s` contains only ASCII whitespace (or is empty).
+priv fn is_blank_line(s: str) -> bool {
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        if !is_ascii_ws(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an unsigned decimal integer from `s` (returns `.None` on empty, non-digit, or overflow).
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    let trimmed: str = trim_ascii(s)
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses a signed decimal integer from `s`.
+priv fn parse_i64_ascii(s: str) -> Option<i64> {
+    let trimmed: str = trim_ascii(s)
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(trimmed)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Formats a `u64` as decimal ASCII text.
+priv fn u64_to_str(n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64(n)
+    bytes_to_str(move b)
+}
+
+/// Returns `true` if `s` starts with `prefix` at byte offset `pos`.
+priv fn starts_with_at(s: str, pos: u64, prefix: str) -> bool {
+    let plen: u64 = prefix.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for i in 0u64..plen {
+        if s.byte(pos + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Finds the byte index of `needle` in `s` starting at `from`, or `.None`.
+priv fn find_byte_from(s: str, needle: u8, from: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = from
+    while i < n {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the byte index of substring `needle` in `s` starting at `from`, or `.None`.
+priv fn find_str_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let m: u64 = needle.len()
+    if m == 0u64 {
+        return if from <= n { .Some(from) } else { .None }
+    }
+    if from + m > n {
+        return .None
+    }
+    let limit: u64 = n - m + 1u64
+    let i: u64 = from
+    while i < limit {
+        if starts_with_at(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Pops the last element of `v`, returning `.None` if `v` is empty.
+priv fn pop_opt<T>(mut v: Vec<T>) -> Option<T> {
+    try {
+        .Some(v.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+/// Returns `true` if `url` uses a dangerous scheme (`javascript:`, `vbscript:`, `data:text/html`).
+/// Strips ASCII whitespace and control characters before checking the lowercased scheme prefix.
+priv fn is_dangerous_url(url: str) -> bool {
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(url.len())
+    for i in 0u64..url.len() {
+        let b: u8 = url.byte(i)
+        if b > 32u8 && b != 127u8 {
+            cleaned.push_byte(to_ascii_lower_byte(b))
+        }
+    }
+    let lower: str = bytes_to_str(move cleaned)
+    lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:text/html")
+        || lower.starts_with("data:application/xhtml")
+}

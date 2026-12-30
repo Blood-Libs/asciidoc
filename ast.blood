@@ -1,0 +1,631 @@
+/// AsciiDoc Abstract Syntax Tree (AST) types: document, header, attributes, sections, blocks, tables, and inlines.
+namespace asciidoc
+
+/// Document attribute table backed by deterministic HashDoS-safe `std.SecureMap` (`caps: []`).
+/// Tracks both active attribute values and explicitly unset attributes (`:!name:` / `:name!:`).
+pub struct AttrTable {
+    priv values: std.SecureMap<str, str>,
+    priv unset: std.SecureMap<str, bool>,
+}
+
+/// Creates an empty [[AttrTable]].
+pub fn AttrTable.new() -> AttrTable {
+    AttrTable {
+        values: new_secure_map(),
+        unset: new_secure_map(),
+    }
+}
+
+/// Sets attribute `name` (normalized to lowercase ASCII) to `value`.
+pub fn AttrTable.set(mut t: AttrTable, name: str, value: str) {
+    let key: str = to_ascii_lower(trim_ascii(name))
+    if key.is_empty() {
+        return
+    }
+    let _ = t.unset.remove(key)
+    t.values.insert(move key, value.clone())
+}
+
+/// Explicitly unsets attribute `name` (normalized to lowercase ASCII).
+pub fn AttrTable.unset(mut t: AttrTable, name: str) {
+    let key: str = to_ascii_lower(trim_ascii(name))
+    if key.is_empty() {
+        return
+    }
+    let _ = t.values.remove(key)
+    t.unset.insert(move key, true)
+}
+
+/// Returns the value of attribute `name` (case-insensitive), or `.None` if unset/absent.
+pub fn AttrTable.get(t: AttrTable, name: str) -> Option<str> {
+    let key: str = to_ascii_lower(trim_ascii(name))
+    t.values.get_cloned_str(key)
+}
+
+/// Returns `true` if attribute `name` is currently set in `t`.
+pub fn AttrTable.is_set(t: AttrTable, name: str) -> bool {
+    let key: str = to_ascii_lower(trim_ascii(name))
+    t.values.contains_str(key)
+}
+
+/// Returns `true` if attribute `name` was explicitly unset (`:!name:` / `:name!:`).
+pub fn AttrTable.is_explicitly_unset(t: AttrTable, name: str) -> bool {
+    let key: str = to_ascii_lower(trim_ascii(name))
+    t.unset.contains_str(key)
+}
+
+/// Returns all currently active attributes as an ordered list of [[AttrPair]].
+pub fn AttrTable.entries(t: AttrTable) -> Vec<AttrPair> {
+    let out: Vec<AttrPair> = []
+    let ks: [str] = t.values.keys_view()
+    let vs: [str] = t.values.values_view()
+    for i in 0u64..ks.len() {
+        out.push(AttrPair { name: ks[i].clone(), value: vs[i].clone() })
+    }
+    out
+}
+
+/// Number of currently set attributes in `t`.
+pub fn AttrTable.len(t: AttrTable) -> u64 {
+    t.values.len()
+}
+
+/// Returns `true` if no attributes are set in `t`.
+pub fn AttrTable.is_empty(t: AttrTable) -> bool {
+    t.values.is_empty()
+}
+
+/// Parsed author entry from the AsciiDoc document header author line.
+@derive(Eq, Show)
+pub struct Author {
+    pub first: str,
+    pub middle: str,
+    pub last: str,
+    pub full_name: str,
+    pub initials: str,
+    pub email: Option<str>,
+}
+
+/// Parsed revision entry from the AsciiDoc document header revision line.
+@derive(Eq, Show)
+pub struct Revision {
+    pub number: str,
+    pub date: Option<str>,
+    pub remark: Option<str>,
+}
+
+/// AsciiDoc document header (`= Title`, authors, revision).
+@derive(Eq, Show)
+pub struct DocumentHeader {
+    pub title: str,
+    pub title_inlines: Vec<Inline>,
+    pub authors: Vec<Author>,
+    pub revision: Option<Revision>,
+}
+
+/// Table of Contents entry extracted from document sections.
+@derive(Eq, Show)
+pub struct TocEntry {
+    pub id: str,
+    pub level: u64,
+    pub title: str,
+    pub title_inlines: Vec<Inline>,
+}
+
+/// Footnote definition collected during inline parsing.
+@derive(Eq, Show)
+pub struct FootnoteDef {
+    pub number: u64,
+    pub id: Option<str>,
+    pub inlines: Vec<Inline>,
+}
+
+/// Metadata attached to a block via `[[id]]`, `.Title`, and `[style#id.role%opt,pos,k=v]`.
+@derive(Eq, Show)
+pub struct BlockMeta {
+    pub id: Option<str>,
+    pub reftext: Option<str>,
+    pub title: Option<str>,
+    pub title_inlines: Vec<Inline>,
+    pub style: Option<str>,
+    pub roles: Vec<str>,
+    pub options: Vec<str>,
+    pub positional: Vec<str>,
+    pub named: Vec<AttrPair>,
+}
+
+/// Creates an empty [[BlockMeta]].
+pub fn BlockMeta.empty() -> BlockMeta {
+    BlockMeta {
+        id: .None,
+        reftext: .None,
+        title: .None,
+        title_inlines: [],
+        style: .None,
+        roles: [],
+        options: [],
+        positional: [],
+        named: [],
+    }
+}
+
+/// Returns `true` if no metadata fields are populated.
+pub fn BlockMeta.is_empty(m: BlockMeta) -> bool {
+    m.id.is_none()
+        && m.reftext.is_none()
+        && m.title.is_none()
+        && m.style.is_none()
+        && m.roles.is_empty()
+        && m.options.is_empty()
+        && m.positional.is_empty()
+        && m.named.is_empty()
+}
+
+/// Returns `true` if option `opt` (case-insensitive) is present on `m`.
+pub fn BlockMeta.has_option(m: BlockMeta, opt: str) -> bool {
+    let target: str = to_ascii_lower(opt)
+    for o in m.options {
+        if to_ascii_lower(o) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if role `role` is present on `m`.
+pub fn BlockMeta.has_role(m: BlockMeta, role: str) -> bool {
+    for r in m.roles {
+        if r == role {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the value of named attribute `key` (case-insensitive), or `.None`.
+pub fn BlockMeta.get_named(m: BlockMeta, key: str) -> Option<str> {
+    let target: str = to_ascii_lower(key)
+    let found: Option<str> = .None
+    for p in m.named {
+        if to_ascii_lower(p.name) == target {
+            found = .Some(p.value.clone())
+        }
+    }
+    found
+}
+
+/// Returns positional argument `idx` (0-based, where index 0 is the style/first slot), or `.None`.
+pub fn BlockMeta.get_pos(m: BlockMeta, idx: u64) -> Option<str> {
+    if idx < m.positional.len() {
+        .Some(m.positional[idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// AsciiDoc admonition types.
+@derive(Copy, Eq, Show)
+pub enum AdmonitionKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+/// Display label for an admonition (`"Note"`, `"Tip"`, etc.).
+pub fn AdmonitionKind.label(k: AdmonitionKind) -> str {
+    match k {
+        .Note => "Note",
+        .Tip => "Tip",
+        .Important => "Important",
+        .Warning => "Warning",
+        .Caution => "Caution",
+    }
+}
+
+/// Lowercase CSS/DocBook identifier for an admonition (`"note"`, `"warning"`, etc.).
+pub fn AdmonitionKind.class_name(k: AdmonitionKind) -> str {
+    match k {
+        .Note => "note",
+        .Tip => "tip",
+        .Important => "important",
+        .Warning => "warning",
+        .Caution => "caution",
+    }
+}
+
+/// Numbering style of an ordered list.
+@derive(Copy, Eq, Show)
+pub enum OrderedStyle {
+    Arabic,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+}
+
+/// CSS class / HTML type name for an [[OrderedStyle]].
+pub fn OrderedStyle.class_name(s: OrderedStyle) -> str {
+    match s {
+        .Arabic => "arabic",
+        .LowerAlpha => "loweralpha",
+        .UpperAlpha => "upperalpha",
+        .LowerRoman => "lowerroman",
+        .UpperRoman => "upperroman",
+    }
+}
+
+/// Kind of standard list (`Unordered` or `Ordered`).
+@derive(Copy, Eq, Show)
+pub enum ListKind {
+    Unordered,
+    Ordered { style: OrderedStyle, start: u64 },
+}
+
+/// Checklist marker state on an unordered list item.
+@derive(Copy, Eq, Show)
+pub enum CheckState {
+    None,
+    Unchecked,
+    Checked,
+}
+
+/// Single item in an unordered or ordered list.
+@derive(Eq, Show)
+pub struct ListItem {
+    pub marker: str,
+    pub check: CheckState,
+    pub text: Vec<Inline>,
+    pub blocks: Vec<Block>,
+}
+
+/// Single term/description entry in an AsciiDoc description list (`term:: desc`).
+@derive(Eq, Show)
+pub struct DescriptionItem {
+    pub terms: Vec<Vec<Inline>>,
+    pub principal: Vec<Inline>,
+    pub blocks: Vec<Block>,
+}
+
+/// Single item in a callout list (`<1> explanation`).
+@derive(Eq, Show)
+pub struct CalloutItem {
+    pub number: u64,
+    pub text: Vec<Inline>,
+    pub blocks: Vec<Block>,
+}
+
+/// Horizontal alignment in a table column or cell.
+@derive(Copy, Eq, Show)
+pub enum HAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// CSS class suffix for [[HAlign]].
+pub fn HAlign.as_str(a: HAlign) -> str {
+    match a {
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+    }
+}
+
+/// Vertical alignment in a table column or cell.
+@derive(Copy, Eq, Show)
+pub enum VAlign {
+    Top,
+    Middle,
+    Bottom,
+}
+
+/// CSS class suffix for [[VAlign]].
+pub fn VAlign.as_str(a: VAlign) -> str {
+    match a {
+        .Top => "top",
+        .Middle => "middle",
+        .Bottom => "bottom",
+    }
+}
+
+/// Cell formatting/content style specifier (`a`, `m`, `s`, `e`, `h`, `l`, `d`).
+@derive(Copy, Eq, Show)
+pub enum CellStyle {
+    Default,
+    AsciiDoc,
+    Emphasis,
+    Header,
+    Literal,
+    Monospace,
+    Strong,
+}
+
+/// Short code string for [[CellStyle]].
+pub fn CellStyle.as_str(s: CellStyle) -> str {
+    match s {
+        .Default => "default",
+        .AsciiDoc => "asciidoc",
+        .Emphasis => "emphasis",
+        .Header => "header",
+        .Literal => "literal",
+        .Monospace => "monospace",
+        .Strong => "strong",
+    }
+}
+
+/// Specification for a single table column parsed from `cols="..."`.
+@derive(Copy, Eq, Show)
+pub struct ColumnSpec {
+    pub width: u64,
+    pub is_percent: bool,
+    pub is_auto: bool,
+    pub halign: HAlign,
+    pub valign: VAlign,
+    pub style: CellStyle,
+}
+
+/// Returns a default proportional left/top column specification.
+pub fn ColumnSpec.default() -> ColumnSpec {
+    ColumnSpec {
+        width: 1u64,
+        is_percent: false,
+        is_auto: false,
+        halign: .Left,
+        valign: .Top,
+        style: .Default,
+    }
+}
+
+/// Single cell inside an AsciiDoc pipe table.
+@derive(Eq, Show)
+pub struct TableCell {
+    pub colspan: u64,
+    pub rowspan: u64,
+    pub halign: HAlign,
+    pub valign: VAlign,
+    pub style: CellStyle,
+    pub raw: str,
+    pub inlines: Vec<Inline>,
+    pub blocks: Vec<Block>,
+}
+
+/// Single row inside an AsciiDoc pipe table.
+@derive(Eq, Show)
+pub struct TableRow {
+    pub cells: Vec<TableCell>,
+}
+
+/// Parsed AsciiDoc pipe table (`|=== ... |===`).
+@derive(Eq, Show)
+pub struct Table {
+    pub meta: BlockMeta,
+    pub columns: Vec<ColumnSpec>,
+    pub head: Vec<TableRow>,
+    pub body: Vec<TableRow>,
+    pub foot: Vec<TableRow>,
+}
+
+/// One line in a listing/source block with any trailing callout numbers extracted.
+@derive(Eq, Show)
+pub struct CodeLine {
+    pub text: str,
+    pub callouts: Vec<u64>,
+}
+
+/// Hierarchical document section (`==` .. `======`).
+@derive(Eq, Show)
+pub struct Section {
+    pub level: u64,
+    pub id: str,
+    pub meta: BlockMeta,
+    pub title: str,
+    pub title_inlines: Vec<Inline>,
+    pub blocks: Vec<Block>,
+}
+
+/// Top-level or nested AsciiDoc block AST node.
+@derive(Eq, Show)
+pub enum Block {
+    Section(Section),
+    DiscreteHeading {
+        level: u64,
+        id: str,
+        meta: BlockMeta,
+        title: str,
+        title_inlines: Vec<Inline>,
+    },
+    Paragraph {
+        meta: BlockMeta,
+        inlines: Vec<Inline>,
+    },
+    Listing {
+        meta: BlockMeta,
+        language: Option<str>,
+        raw: str,
+        lines: Vec<CodeLine>,
+    },
+    Literal {
+        meta: BlockMeta,
+        raw: str,
+    },
+    Example {
+        meta: BlockMeta,
+        collapsible: bool,
+        open: bool,
+        blocks: Vec<Block>,
+    },
+    Sidebar {
+        meta: BlockMeta,
+        blocks: Vec<Block>,
+    },
+    Quote {
+        meta: BlockMeta,
+        attribution: Option<str>,
+        citetitle: Option<str>,
+        blocks: Vec<Block>,
+    },
+    Verse {
+        meta: BlockMeta,
+        attribution: Option<str>,
+        citetitle: Option<str>,
+        inlines: Vec<Inline>,
+    },
+    Open {
+        meta: BlockMeta,
+        blocks: Vec<Block>,
+    },
+    Passthrough {
+        meta: BlockMeta,
+        raw: str,
+    },
+    Admonition {
+        kind: AdmonitionKind,
+        meta: BlockMeta,
+        blocks: Vec<Block>,
+    },
+    List {
+        kind: ListKind,
+        meta: BlockMeta,
+        items: Vec<ListItem>,
+    },
+    DescriptionList {
+        meta: BlockMeta,
+        items: Vec<DescriptionItem>,
+    },
+    CalloutList {
+        meta: BlockMeta,
+        items: Vec<CalloutItem>,
+    },
+    Table(Table),
+    BlockImage {
+        meta: BlockMeta,
+        target: str,
+        alt: str,
+        width: Option<str>,
+        height: Option<str>,
+        link: Option<str>,
+    },
+    BlockMacro {
+        meta: BlockMeta,
+        name: str,
+        target: str,
+        attr_text: str,
+    },
+    ThematicBreak {
+        meta: BlockMeta,
+    },
+    PageBreak {
+        meta: BlockMeta,
+    },
+}
+
+/// Inline formatting span kind.
+@derive(Copy, Eq, Show)
+pub enum QuoteKind {
+    Strong,
+    Emphasis,
+    Monospace,
+    Mark,
+    Superscript,
+    Subscript,
+    Span,
+}
+
+/// Short type name for [[QuoteKind]].
+pub fn QuoteKind.as_str(k: QuoteKind) -> str {
+    match k {
+        .Strong => "strong",
+        .Emphasis => "emphasis",
+        .Monospace => "monospace",
+        .Mark => "mark",
+        .Superscript => "superscript",
+        .Subscript => "subscript",
+        .Span => "span",
+    }
+}
+
+/// Inline AST node inside paragraphs, titles, list items, table cells, and footnotes.
+@derive(Eq, Show)
+pub enum Inline {
+    Text(str),
+    HardBreak,
+    SoftBreak,
+    Passthrough {
+        raw: str,
+        escape_html: bool,
+    },
+    Formatted {
+        kind: QuoteKind,
+        id: Option<str>,
+        roles: Vec<str>,
+        children: Vec<Inline>,
+    },
+    Link {
+        target: str,
+        label: Vec<Inline>,
+        is_mailto: bool,
+        new_window: bool,
+        roles: Vec<str>,
+    },
+    InlineImage {
+        target: str,
+        alt: str,
+        width: Option<str>,
+        height: Option<str>,
+        roles: Vec<str>,
+    },
+    Xref {
+        target: str,
+        label: Option<Vec<Inline>>,
+        resolved_label: Option<str>,
+    },
+    Anchor {
+        id: str,
+        reftext: Option<str>,
+    },
+    FootnoteRef {
+        number: u64,
+        id: Option<str>,
+        is_backref: bool,
+    },
+    Kbd {
+        keys: Vec<str>,
+    },
+    Button {
+        label: str,
+    },
+    Menu {
+        root: str,
+        items: Vec<str>,
+    },
+    CalloutRef {
+        number: u64,
+    },
+}
+
+/// Complete parsed AsciiDoc document.
+pub struct Document {
+    pub header: Option<DocumentHeader>,
+    pub attributes: AttrTable,
+    pub blocks: Vec<Block>,
+    pub toc: Vec<TocEntry>,
+    pub footnotes: Vec<FootnoteDef>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Returns the effective value of document attribute `name` (checking built-ins as fallback).
+pub fn Document.get_attr(doc: Document, name: str) -> Option<str> {
+    resolve_attr_value(doc.attributes, name)
+}
+
+/// Returns `true` if document attribute `name` is set (or is an active non-unset built-in).
+pub fn Document.has_attr(doc: Document, name: str) -> bool {
+    is_attr_defined(doc.attributes, name)
+}
+
+/// Returns the active document attributes as an ordered list of [[AttrPair]].
+pub fn Document.attr_entries(doc: Document) -> Vec<AttrPair> {
+    doc.attributes.entries()
+}

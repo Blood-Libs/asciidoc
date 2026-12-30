@@ -1,0 +1,9 @@
+/// `asciidoc`: pure Blood Eclipse AsciiDoc Language parser, document attributes & conditional
+/// preprocessor, AST, and HTML5 / DocBook 5 / JSON exporters.
+Package {
+    name: "asciidoc"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

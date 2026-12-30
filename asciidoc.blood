@@ -1,0 +1,62 @@
+/// Public facade API for parsing AsciiDoc documents and rendering to HTML5, DocBook 5, and JSON.
+namespace asciidoc
+
+/// Parses an AsciiDoc source string into a [[Document]] AST using default [[ParseOptions]].
+pub fn parse(src: str) -> Document {
+    parse_document_internal(src, ParseOptions.default())
+}
+
+/// Parses an AsciiDoc source string into a [[Document]] AST using explicit `opts`.
+pub fn parse_with_options(src: str, opts: ParseOptions) -> Document {
+    parse_document_internal(src, opts)
+}
+
+/// Parses `src` and renders it directly to semantic HTML5 using default options.
+pub fn render_html(src: str) -> str {
+    document_to_html(parse(src), HtmlOptions.default())
+}
+
+/// Parses `src` and renders it directly to hardened HTML5 (`allow_passthrough: false`, URL sanitization on).
+pub fn render_html_safe(src: str) -> str {
+    document_to_html(parse(src), HtmlOptions.safe())
+}
+
+/// Parses `src` with `parse_opts` and renders to HTML5 with `html_opts`.
+pub fn render_html_with_options(src: str, parse_opts: ParseOptions, html_opts: HtmlOptions) -> str {
+    document_to_html(parse_with_options(src, parse_opts), html_opts)
+}
+
+/// Parses `src` and exports it directly to well-formed DocBook 5.0 XML.
+pub fn render_docbook(src: str) -> str {
+    document_to_docbook(parse(src))
+}
+
+/// Parses `src` and exports its full AST directly to compact RFC 8259 JSON.
+pub fn render_json(src: str) -> str {
+    document_to_json(parse(src))
+}
+
+/// Convenience method converting `doc` to HTML5 with default [[HtmlOptions]].
+pub fn Document.to_html(doc: Document) -> str {
+    document_to_html(doc, HtmlOptions.default())
+}
+
+/// Convenience method converting `doc` to HTML5 with custom `opts`.
+pub fn Document.to_html_with(doc: Document, opts: HtmlOptions) -> str {
+    document_to_html(doc, opts)
+}
+
+/// Convenience method converting `doc` to DocBook 5.0 XML.
+pub fn Document.to_docbook(doc: Document) -> str {
+    document_to_docbook(doc)
+}
+
+/// Convenience method converting `doc` to compact RFC 8259 JSON.
+pub fn Document.to_json(doc: Document) -> str {
+    document_to_json(doc)
+}
+
+/// Convenience method converting `doc` to pretty-printed RFC 8259 JSON.
+pub fn Document.to_json_pretty(doc: Document) -> str fails { std.json.Bad } {
+    document_to_json_pretty(doc)?
+}

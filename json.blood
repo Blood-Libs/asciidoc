@@ -1,0 +1,541 @@
+/// Full RFC 8259 JSON AST exporter powered by `std.json.Writer`.
+namespace asciidoc
+
+/// Writes an `Option<str>` field as a JSON string or `null`.
+priv fn json_field_opt_str(mut w: std.json.Writer, name: str, v: Option<str>) {
+    match v {
+        .Some(s) => w.field_str(name, s),
+        .None => w.field_null(name),
+    }
+}
+
+/// Writes a `Vec<str>` as a JSON array of strings.
+priv fn json_write_str_array(mut w: std.json.Writer, xs: Vec<str>) {
+    w.begin_array()
+    for s in xs {
+        w.str(s)
+    }
+    w.end_array()
+}
+
+/// Writes a [[BlockMeta]] JSON object.
+priv fn write_meta_json(mut w: std.json.Writer, meta: BlockMeta) {
+    w.begin_object()
+    json_field_opt_str(mut w, "id", meta.id)
+    json_field_opt_str(mut w, "reftext", meta.reftext)
+    json_field_opt_str(mut w, "title", meta.title)
+    json_field_opt_str(mut w, "style", meta.style)
+    w.key("roles")
+    json_write_str_array(mut w, meta.roles)
+    w.key("options")
+    json_write_str_array(mut w, meta.options)
+    w.key("positional")
+    json_write_str_array(mut w, meta.positional)
+    w.key("named")
+    w.begin_object()
+    for p in meta.named {
+        w.field_str(p.name, p.value)
+    }
+    w.end_object()
+    w.end_object()
+}
+
+/// Writes a single [[Inline]] node to JSON.
+priv fn write_inline_json(mut w: std.json.Writer, inl: Inline, depth: u64) {
+    if depth >= MAX_DEPTH {
+        w.begin_object()
+        w.field_str("type", "depth_limit")
+        w.end_object()
+        return
+    }
+    w.begin_object()
+    match inl {
+        .Text(s) => {
+            w.field_str("type", "text")
+            w.field_str("value", s)
+        }
+        .HardBreak => {
+            w.field_str("type", "hard_break")
+        }
+        .SoftBreak => {
+            w.field_str("type", "soft_break")
+        }
+        .Passthrough { raw, escape_html } => {
+            w.field_str("type", "passthrough")
+            w.field_str("raw", raw)
+            w.field_bool("escape_html", escape_html)
+        }
+        .Formatted { kind, id, roles, children } => {
+            w.field_str("type", "formatted")
+            w.field_str("kind", kind.as_str())
+            json_field_opt_str(mut w, "id", id)
+            w.key("roles")
+            json_write_str_array(mut w, roles)
+            w.key("children")
+            write_inlines_json(mut w, children, depth + 1u64)
+        }
+        .Link { target, label, is_mailto, new_window, roles } => {
+            w.field_str("type", "link")
+            w.field_str("target", target)
+            w.field_bool("is_mailto", is_mailto)
+            w.field_bool("new_window", new_window)
+            w.key("roles")
+            json_write_str_array(mut w, roles)
+            w.key("label")
+            write_inlines_json(mut w, label, depth + 1u64)
+        }
+        .InlineImage { target, alt, width, height, roles } => {
+            w.field_str("type", "inline_image")
+            w.field_str("target", target)
+            w.field_str("alt", alt)
+            json_field_opt_str(mut w, "width", width)
+            json_field_opt_str(mut w, "height", height)
+            w.key("roles")
+            json_write_str_array(mut w, roles)
+        }
+        .Xref { target, label, resolved_label } => {
+            w.field_str("type", "xref")
+            w.field_str("target", target)
+            json_field_opt_str(mut w, "resolved_label", resolved_label)
+            w.key("label")
+            match label {
+                .Some(ls) => write_inlines_json(mut w, ls, depth + 1u64),
+                .None => w.null(),
+            }
+        }
+        .Anchor { id, reftext } => {
+            w.field_str("type", "anchor")
+            w.field_str("id", id)
+            json_field_opt_str(mut w, "reftext", reftext)
+        }
+        .FootnoteRef { number, id, is_backref } => {
+            w.field_str("type", "footnote_ref")
+            w.field_u64("number", number)
+            json_field_opt_str(mut w, "id", id)
+            w.field_bool("is_backref", is_backref)
+        }
+        .Kbd { keys } => {
+            w.field_str("type", "kbd")
+            w.key("keys")
+            json_write_str_array(mut w, keys)
+        }
+        .Button { label } => {
+            w.field_str("type", "button")
+            w.field_str("label", label)
+        }
+        .Menu { root, items } => {
+            w.field_str("type", "menu")
+            w.field_str("root", root)
+            w.key("items")
+            json_write_str_array(mut w, items)
+        }
+        .CalloutRef { number } => {
+            w.field_str("type", "callout_ref")
+            w.field_u64("number", number)
+        }
+    }
+    w.end_object()
+}
+
+/// Writes an array of [[Inline]] nodes to JSON.
+priv fn write_inlines_json(mut w: std.json.Writer, inlines: Vec<Inline>, depth: u64) {
+    w.begin_array()
+    for inl in inlines {
+        write_inline_json(mut w, inl, depth)
+    }
+    w.end_array()
+}
+
+/// Writes a list of [[TableRow]]s to JSON.
+priv fn write_table_rows_json(mut w: std.json.Writer, rows: Vec<TableRow>, depth: u64) {
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.key("cells")
+        w.begin_array()
+        for c in r.cells {
+            w.begin_object()
+            w.field_u64("colspan", c.colspan)
+            w.field_u64("rowspan", c.rowspan)
+            w.field_str("halign", c.halign.as_str())
+            w.field_str("valign", c.valign.as_str())
+            w.field_str("style", c.style.as_str())
+            w.field_str("raw", c.raw)
+            w.key("inlines")
+            write_inlines_json(mut w, c.inlines, 0u64)
+            w.key("blocks")
+            write_blocks_json(mut w, c.blocks, depth + 1u64)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Writes a single [[Block]] node to JSON.
+priv fn write_block_json(mut w: std.json.Writer, blk: Block, depth: u64) {
+    if depth >= MAX_DEPTH {
+        w.begin_object()
+        w.field_str("type", "depth_limit")
+        w.end_object()
+        return
+    }
+    w.begin_object()
+    match blk {
+        .Section(sec) => {
+            w.field_str("type", "section")
+            w.field_u64("level", sec.level)
+            w.field_str("id", sec.id)
+            w.field_str("title", sec.title)
+            w.key("title_inlines")
+            write_inlines_json(mut w, sec.title_inlines, 0u64)
+            w.key("meta")
+            write_meta_json(mut w, sec.meta)
+            w.key("blocks")
+            write_blocks_json(mut w, sec.blocks, depth + 1u64)
+        }
+        .DiscreteHeading { level, id, meta, title, title_inlines } => {
+            w.field_str("type", "discrete_heading")
+            w.field_u64("level", level)
+            w.field_str("id", id)
+            w.field_str("title", title)
+            w.key("title_inlines")
+            write_inlines_json(mut w, title_inlines, 0u64)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+        }
+        .Paragraph { meta, inlines } => {
+            w.field_str("type", "paragraph")
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("inlines")
+            write_inlines_json(mut w, inlines, 0u64)
+        }
+        .Listing { meta, language, raw, lines } => {
+            w.field_str("type", "listing")
+            json_field_opt_str(mut w, "language", language)
+            w.field_str("raw", raw)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("lines")
+            w.begin_array()
+            for cl in lines {
+                w.begin_object()
+                w.field_str("text", cl.text)
+                w.key("callouts")
+                w.begin_array()
+                for n in cl.callouts {
+                    w.u64(n)
+                }
+                w.end_array()
+                w.end_object()
+            }
+            w.end_array()
+        }
+        .Literal { meta, raw } => {
+            w.field_str("type", "literal")
+            w.field_str("raw", raw)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+        }
+        .Example { meta, collapsible, open, blocks } => {
+            w.field_str("type", "example")
+            w.field_bool("collapsible", collapsible)
+            w.field_bool("open", open)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("blocks")
+            write_blocks_json(mut w, blocks, depth + 1u64)
+        }
+        .Sidebar { meta, blocks } => {
+            w.field_str("type", "sidebar")
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("blocks")
+            write_blocks_json(mut w, blocks, depth + 1u64)
+        }
+        .Quote { meta, attribution, citetitle, blocks } => {
+            w.field_str("type", "quote")
+            json_field_opt_str(mut w, "attribution", attribution)
+            json_field_opt_str(mut w, "citetitle", citetitle)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("blocks")
+            write_blocks_json(mut w, blocks, depth + 1u64)
+        }
+        .Verse { meta, attribution, citetitle, inlines } => {
+            w.field_str("type", "verse")
+            json_field_opt_str(mut w, "attribution", attribution)
+            json_field_opt_str(mut w, "citetitle", citetitle)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("inlines")
+            write_inlines_json(mut w, inlines, 0u64)
+        }
+        .Open { meta, blocks } => {
+            w.field_str("type", "open")
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("blocks")
+            write_blocks_json(mut w, blocks, depth + 1u64)
+        }
+        .Passthrough { meta, raw } => {
+            w.field_str("type", "passthrough")
+            w.field_str("raw", raw)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+        }
+        .Admonition { kind, meta, blocks } => {
+            w.field_str("type", "admonition")
+            w.field_str("kind", kind.class_name())
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("blocks")
+            write_blocks_json(mut w, blocks, depth + 1u64)
+        }
+        .List { kind, meta, items } => {
+            w.field_str("type", "list")
+            match kind {
+                .Unordered => {
+                    w.field_str("kind", "unordered")
+                }
+                .Ordered { style, start } => {
+                    w.field_str("kind", "ordered")
+                    w.field_str("style", style.class_name())
+                    w.field_u64("start", start)
+                }
+            }
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("items")
+            w.begin_array()
+            for it in items {
+                w.begin_object()
+                w.field_str("marker", it.marker)
+                let cs: str = match it.check {
+                    .None => "none",
+                    .Unchecked => "unchecked",
+                    .Checked => "checked",
+                }
+                w.field_str("check", cs)
+                w.key("text")
+                write_inlines_json(mut w, it.text, 0u64)
+                w.key("blocks")
+                write_blocks_json(mut w, it.blocks, depth + 1u64)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        .DescriptionList { meta, items } => {
+            w.field_str("type", "description_list")
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("items")
+            w.begin_array()
+            for it in items {
+                w.begin_object()
+                w.key("terms")
+                w.begin_array()
+                for term in it.terms {
+                    write_inlines_json(mut w, term, 0u64)
+                }
+                w.end_array()
+                w.key("principal")
+                write_inlines_json(mut w, it.principal, 0u64)
+                w.key("blocks")
+                write_blocks_json(mut w, it.blocks, depth + 1u64)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        .CalloutList { meta, items } => {
+            w.field_str("type", "callout_list")
+            w.key("meta")
+            write_meta_json(mut w, meta)
+            w.key("items")
+            w.begin_array()
+            for it in items {
+                w.begin_object()
+                w.field_u64("number", it.number)
+                w.key("text")
+                write_inlines_json(mut w, it.text, 0u64)
+                w.key("blocks")
+                write_blocks_json(mut w, it.blocks, depth + 1u64)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        .Table(tbl) => {
+            w.field_str("type", "table")
+            w.key("meta")
+            write_meta_json(mut w, tbl.meta)
+            w.key("columns")
+            w.begin_array()
+            for c in tbl.columns {
+                w.begin_object()
+                w.field_u64("width", c.width)
+                w.field_bool("is_percent", c.is_percent)
+                w.field_bool("is_auto", c.is_auto)
+                w.field_str("halign", c.halign.as_str())
+                w.field_str("valign", c.valign.as_str())
+                w.field_str("style", c.style.as_str())
+                w.end_object()
+            }
+            w.end_array()
+            w.key("head")
+            write_table_rows_json(mut w, tbl.head, depth)
+            w.key("body")
+            write_table_rows_json(mut w, tbl.body, depth)
+            w.key("foot")
+            write_table_rows_json(mut w, tbl.foot, depth)
+        }
+        .BlockImage { meta, target, alt, width, height, link } => {
+            w.field_str("type", "block_image")
+            w.field_str("target", target)
+            w.field_str("alt", alt)
+            json_field_opt_str(mut w, "width", width)
+            json_field_opt_str(mut w, "height", height)
+            json_field_opt_str(mut w, "link", link)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+        }
+        .BlockMacro { meta, name, target, attr_text } => {
+            w.field_str("type", "block_macro")
+            w.field_str("name", name)
+            w.field_str("target", target)
+            w.field_str("attr_text", attr_text)
+            w.key("meta")
+            write_meta_json(mut w, meta)
+        }
+        .ThematicBreak { meta } => {
+            w.field_str("type", "thematic_break")
+            w.key("meta")
+            write_meta_json(mut w, meta)
+        }
+        .PageBreak { meta } => {
+            w.field_str("type", "page_break")
+            w.key("meta")
+            write_meta_json(mut w, meta)
+        }
+    }
+    w.end_object()
+}
+
+/// Writes an array of [[Block]] nodes to JSON.
+priv fn write_blocks_json(mut w: std.json.Writer, blocks: Vec<Block>, depth: u64) {
+    w.begin_array()
+    for blk in blocks {
+        write_block_json(mut w, blk, depth)
+    }
+    w.end_array()
+}
+
+/// Converts a [[DiagnosticKind]] to its stable JSON string name.
+priv fn diagnostic_kind_str(k: DiagnosticKind) -> str {
+    match k {
+        .AttributeCycle => "attribute_cycle",
+        .MaxDepthExceeded => "max_depth_exceeded",
+        .UnterminatedConditional => "unterminated_conditional",
+        .UnexpectedEndif => "unexpected_endif",
+        .IncludeNotFound => "include_not_found",
+        .IncludeCycle => "include_cycle",
+        .InvalidIfeval => "invalid_ifeval",
+        .UnterminatedBlock => "unterminated_block",
+    }
+}
+
+/// Serializes the full [[Document]] AST to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn document_to_json(doc: Document) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("type", "document")
+
+    w.key("header")
+    match doc.header {
+        .Some(h) => {
+            w.begin_object()
+            w.field_str("title", h.title)
+            w.key("title_inlines")
+            write_inlines_json(mut w, h.title_inlines, 0u64)
+            w.key("authors")
+            w.begin_array()
+            for a in h.authors {
+                w.begin_object()
+                w.field_str("first", a.first)
+                w.field_str("middle", a.middle)
+                w.field_str("last", a.last)
+                w.field_str("full_name", a.full_name)
+                w.field_str("initials", a.initials)
+                json_field_opt_str(mut w, "email", a.email)
+                w.end_object()
+            }
+            w.end_array()
+            w.key("revision")
+            match h.revision {
+                .Some(rev) => {
+                    w.begin_object()
+                    w.field_str("number", rev.number)
+                    json_field_opt_str(mut w, "date", rev.date)
+                    json_field_opt_str(mut w, "remark", rev.remark)
+                    w.end_object()
+                }
+                .None => w.null(),
+            }
+            w.end_object()
+        }
+        .None => w.null(),
+    }
+
+    w.key("attributes")
+    w.begin_object()
+    for pair in doc.attributes.entries() {
+        w.field_str(pair.name, pair.value)
+    }
+    w.end_object()
+
+    w.key("toc")
+    w.begin_array()
+    for entry in doc.toc {
+        w.begin_object()
+        w.field_str("id", entry.id)
+        w.field_u64("level", entry.level)
+        w.field_str("title", entry.title)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("blocks")
+    write_blocks_json(mut w, doc.blocks, 0u64)
+
+    w.key("footnotes")
+    w.begin_array()
+    for fn_def in doc.footnotes {
+        w.begin_object()
+        w.field_u64("number", fn_def.number)
+        json_field_opt_str(mut w, "id", fn_def.id)
+        w.key("inlines")
+        write_inlines_json(mut w, fn_def.inlines, 0u64)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("warnings")
+    w.begin_array()
+    for warn in doc.warnings {
+        w.begin_object()
+        w.field_str("kind", diagnostic_kind_str(warn.kind))
+        w.field_u64("line", warn.line)
+        w.field_str("message", warn.message)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Serializes the full [[Document]] AST to pretty-printed RFC 8259 JSON (2-space indentation).
+pub fn document_to_json_pretty(doc: Document) -> str fails { std.json.Bad } {
+    std.json.format_pretty(document_to_json(doc))?
+}

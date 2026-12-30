@@ -1,0 +1,1206 @@
+/// AsciiDoc inline parser: constrained & unconstrained quotes, roles, passthroughs,
+/// links, auto-URLs, inline images, cross-references, footnotes, UI macros (`kbd`, `btn`, `menu`),
+/// callout markers, typographic replacements, and hard line breaks.
+namespace asciidoc
+
+/// Mutable state threaded through inline parsing across a document.
+priv struct InlineState {
+    priv attrs: AttrTable,
+    priv opts: ParseOptions,
+    priv footnotes: Vec<FootnoteDef>,
+    priv named_footnotes: std.SecureMap<str, u64>,
+    priv warnings: Vec<Diagnostic>,
+}
+
+/// Creates a fresh [[InlineState]] (free namespace-visible constructor).
+priv fn new_inline_state(move attrs: AttrTable, opts: ParseOptions) -> InlineState {
+    InlineState {
+        attrs,
+        opts: opts.clone(),
+        footnotes: [],
+        named_footnotes: new_secure_map(),
+        warnings: [],
+    }
+}
+
+/// Flushes accumulated text bytes into `out` as an `Inline.Text` node (coalescing adjacent text).
+priv fn flush_text(mut txt: std.bytes.Bytes, mut out: Vec<Inline>) {
+    if txt.is_empty() {
+        return
+    }
+    let s: str = bytes_to_str(move txt)
+    txt = std.bytes.Bytes.new()
+    if !out.is_empty() {
+        let last_idx: u64 = out.len() - 1u64
+        match out[last_idx] {
+            .Text(prev) => {
+                let merged: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prev.len() + s.len())
+                merged.push_str(prev)
+                merged.push_str(s)
+                out[last_idx] = .Text(bytes_to_str(move merged))
+                return
+            }
+            _ => {}
+        }
+    }
+    out.push(.Text(move s))
+}
+
+/// Finds a closing `]` starting at `open_bracket + 1`, honoring `\]` escapes.
+/// Returns `.Some(close_pos)` or `.None`.
+priv fn find_closing_bracket(s: str, open_bracket: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = open_bracket + 1u64
+    let depth: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == 91u8 {
+            depth += 1u64
+        } else if b == 93u8 {
+            if depth == 0u64 {
+                return .Some(i)
+            }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Unescapes `\]` inside macro bracket attribute content.
+priv fn unescape_bracket_text(s: str) -> str {
+    let n: u64 = s.len()
+    if !s.contains("\\]") {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 92u8 && i + 1u64 < n && s.byte(i + 1u64) == 93u8 {
+            out.push_byte(93u8)
+            i += 2u64
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    bytes_to_str(move out)
+}
+
+/// Checks if byte `b` is a valid boundary before a constrained quote opener.
+priv fn is_constrained_before(s: str, pos: u64) -> bool {
+    if pos == 0u64 {
+        return true
+    }
+    let prev: u8 = s.byte(pos - 1u64)
+    !is_ascii_word(prev) && prev < 128u8
+}
+
+/// Checks if byte `b` is a valid boundary after a constrained quote closer.
+priv fn is_constrained_after(s: str, end_exclusive: u64) -> bool {
+    if end_exclusive >= s.len() {
+        return true
+    }
+    let next: u8 = s.byte(end_exclusive)
+    !is_ascii_word(next) && next < 128u8
+}
+
+/// Finds the matching closer for a single-character constrained quote (`*`, `_`, `` ` ``, `#`, `+`)
+/// starting after the opening marker at `content_start`.
+priv fn find_constrained_close(s: str, content_start: u64, delim: u8) -> Option<u64> {
+    let n: u64 = s.len()
+    if content_start >= n || is_ascii_ws(s.byte(content_start)) || s.byte(content_start) == delim {
+        return .None
+    }
+    let i: u64 = content_start
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == delim && i > content_start {
+            let prev: u8 = s.byte(i - 1u64)
+            if !is_ascii_ws(prev) && is_constrained_after(s, i + 1u64) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the matching closer for a double-character unconstrained quote (`**`, `__`, ```` `` ````, `##`, `++`).
+priv fn find_unconstrained_close(s: str, content_start: u64, delim: u8) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = content_start
+    while i + 1u64 < n {
+        if s.byte(i) == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if s.byte(i) == delim && s.byte(i + 1u64) == delim && i > content_start {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the closing marker for superscript `^...^` or subscript `~...~` (no spaces/newlines inside).
+priv fn find_sup_sub_close(s: str, content_start: u64, delim: u8) -> Option<u64> {
+    let n: u64 = s.len()
+    if content_start >= n || is_ascii_ws(s.byte(content_start)) || s.byte(content_start) == delim {
+        return .None
+    }
+    let i: u64 = content_start
+    while i < n {
+        let b: u8 = s.byte(i)
+        if is_ascii_ws(b) {
+            return .None
+        }
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == delim && i > content_start {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Expands `{attr}` references in `src` while protecting `+++...+++`, `++...++`, and `pass:[...]`
+/// raw passthrough segments from premature attribute expansion.
+priv fn expand_attrs_outside_passthrough(
+    src: str,
+    attrs: AttrTable,
+    max_attr_depth: u64,
+    mut warnings: Vec<Diagnostic>,
+) -> str {
+    let n: u64 = src.len()
+    if !src.contains("{") {
+        return src.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        // Skip escaped `pass:` or `\+`
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        // Protect `+++...+++`
+        if b == 43u8 && i + 2u64 < n && src.byte(i + 1u64) == 43u8 && src.byte(i + 2u64) == 43u8 {
+            if find_str_from(src, "+++", i + 3u64) is .Some(close_p) {
+                let before: str = safe_slice(src, seg_start, i)
+                out.push_str(substitute_user_attributes(before, attrs, max_attr_depth, mut warnings))
+                out.push_str(safe_slice(src, i, close_p + 3u64))
+                i = close_p + 3u64
+                seg_start = i
+                continue
+            }
+        }
+        // Protect `pass:[...]` (unless `a` attribute substitution is requested in `pass:a[...]`)
+        if b == 112u8 && starts_with_at(src, i, "pass:") {
+            let p: u64 = i + 5u64
+            let has_attr_sub: bool = false
+            while p < n && src.byte(p) != 91u8 && (is_ascii_alpha(src.byte(p)) || src.byte(p) == 44u8) {
+                if src.byte(p) == 97u8 {
+                    has_attr_sub = true
+                }
+                p += 1u64
+            }
+            if p < n && src.byte(p) == 91u8 {
+                if find_closing_bracket(src, p) is .Some(close_b) {
+                    if !has_attr_sub {
+                        let before: str = safe_slice(src, seg_start, i)
+                        out.push_str(substitute_user_attributes(before, attrs, max_attr_depth, mut warnings))
+                        out.push_str(safe_slice(src, i, close_b + 1u64))
+                        i = close_b + 1u64
+                        seg_start = i
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        let tail: str = safe_slice(src, seg_start, n)
+        out.push_str(substitute_user_attributes(tail, attrs, max_attr_depth, mut warnings))
+    }
+    bytes_to_str(move out)
+}
+
+/// Parsed shorthand role/ID bracket result (`[#id.role1.role2]`).
+priv struct SpanRoleHit {
+    priv id: Option<str>,
+    priv roles: Vec<str>,
+}
+
+/// Parsed inline macro `prefix:target[content]` match.
+priv struct MacroHit {
+    priv target: str,
+    priv content: str,
+    priv end_pos: u64,
+}
+
+/// Parses a shorthand role/id bracket list like `[#myid.red.big]` or `[.red]` -> `.Some(SpanRoleHit)`.
+priv fn parse_inline_role_shorthand(inside: str) -> Option<SpanRoleHit> {
+    let trimmed: str = trim_ascii(inside)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let first: u8 = trimmed.byte(0u64)
+    if first != 46u8 && first != 35u8 {
+        return .None
+    }
+    let id: Option<str> = .None
+    let roles: Vec<str> = []
+    let n: u64 = trimmed.len()
+    let i: u64 = 0u64
+    while i < n {
+        let marker: u8 = trimmed.byte(i)
+        if marker != 46u8 && marker != 35u8 {
+            return .None
+        }
+        i += 1u64
+        let start: u64 = i
+        while i < n && trimmed.byte(i) != 46u8 && trimmed.byte(i) != 35u8 {
+            let c: u8 = trimmed.byte(i)
+            if is_ascii_ws(c) || c == 44u8 || c == 61u8 {
+                return .None
+            }
+            i += 1u64
+        }
+        if i == start {
+            return .None
+        }
+        let tok: str = safe_slice(trimmed, start, i)
+        if marker == 35u8 {
+            id = .Some(move tok)
+        } else {
+            roles.push(move tok)
+        }
+    }
+    .Some(SpanRoleHit { id: move id, roles: move roles })
+}
+
+/// Splits comma-separated macro attributes respecting double/single quotes.
+priv fn split_macro_attrs(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = raw.len()
+    let in_q: u8 = 0u8
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if in_q != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == in_q {
+                in_q = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            in_q = b
+            i += 1u64
+            continue
+        }
+        if b == 44u8 {
+            out.push(trim_ascii(safe_slice(raw, start, i)))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= n {
+        let tail: str = trim_ascii(safe_slice(raw, start, n))
+        if !tail.is_empty() || !out.is_empty() {
+            out.push(move tail)
+        }
+    }
+    out
+}
+
+/// Strips matching outer double or single quotes from an attribute value.
+priv fn unquote_attr_val(s: str) -> str {
+    let t: str = trim_ascii(s)
+    if t.len() >= 2u64 {
+        let f: u8 = t.byte(0u64)
+        let l: u8 = t.byte(t.len() - 1u64)
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+            return safe_slice(t, 1u64, t.len() - 1u64)
+        }
+    }
+    t
+}
+
+/// Parses `kbd:[Ctrl+Shift+C]` key sequence into individual key labels.
+priv fn parse_kbd_keys(raw: str) -> Vec<str> {
+    let trimmed: str = trim_ascii(raw)
+    if trimmed.is_empty() {
+        return []
+    }
+    if trimmed == "+" {
+        return ["+"]
+    }
+    let keys: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = trimmed.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = trimmed.byte(i)
+        if b == 92u8 && i + 1u64 < n && trimmed.byte(i + 1u64) == 43u8 {
+            cur.push_byte(43u8)
+            i += 2u64
+            continue
+        }
+        if b == 43u8 {
+            let k: str = trim_ascii(bytes_to_str(move cur))
+            cur = std.bytes.Bytes.new()
+            if !k.is_empty() {
+                keys.push(move k)
+            } else if i + 1u64 == n {
+                // Trailing `+` as a key like `Ctrl++`
+                keys.push("+")
+            }
+            i += 1u64
+            continue
+        }
+        cur.push_byte(b)
+        i += 1u64
+    }
+    let tail: str = trim_ascii(bytes_to_str(move cur))
+    if !tail.is_empty() {
+        keys.push(move tail)
+    }
+    keys
+}
+
+/// Parses link attribute list (`Label`, `Label^`, `Label,window=_blank,role=btn`) into
+/// `(label_raw, new_window, roles)`.
+priv fn parse_link_attrlist(attr_text: str) -> (str, bool, Vec<str>) {
+    let parts: Vec<str> = split_macro_attrs(attr_text)
+    let label_raw: str = ""
+    let new_window: bool = false
+    let roles: Vec<str> = []
+    for pi in 0u64..parts.len() {
+        let p: str = parts[pi]
+        if pi == 0u64 && !p.contains("=") {
+            label_raw = unquote_attr_val(p)
+            continue
+        }
+        if find_byte_from(p, 61u8, 0u64) is .Some(eq) {
+            let k: str = to_ascii_lower(trim_ascii(safe_slice(p, 0u64, eq)))
+            let v: str = unquote_attr_val(safe_slice(p, eq + 1u64, p.len()))
+            if k == "window" && v == "_blank" {
+                new_window = true
+            } else if k == "role" {
+                for r in v.split(" ") {
+                    let rt: str = trim_ascii(r)
+                    if !rt.is_empty() {
+                        roles.push(move rt)
+                    }
+                }
+            }
+        } else if pi == 0u64 {
+            label_raw = unquote_attr_val(p)
+        }
+    }
+    if label_raw.ends_with("^") {
+        new_window = true
+        label_raw = safe_slice(label_raw, 0u64, label_raw.len() - 1u64)
+    }
+    (move label_raw, new_window, move roles)
+}
+
+/// Parses inline/block image macro attributes (`alt,width,height` + named `role=...`, `link=...`).
+priv fn parse_image_attrlist(attr_text: str, target: str) -> (str, Option<str>, Option<str>, Option<str>, Vec<str>) {
+    let parts: Vec<str> = split_macro_attrs(attr_text)
+    let alt: Option<str> = .None
+    let width: Option<str> = .None
+    let height: Option<str> = .None
+    let link: Option<str> = .None
+    let roles: Vec<str> = []
+    let pos_idx: u64 = 0u64
+    for p in parts {
+        if find_byte_from(p, 61u8, 0u64) is .Some(eq) {
+            let k: str = to_ascii_lower(trim_ascii(safe_slice(p, 0u64, eq)))
+            let v: str = unquote_attr_val(safe_slice(p, eq + 1u64, p.len()))
+            if k == "alt" {
+                alt = .Some(v)
+            } else if k == "width" && !v.is_empty() {
+                width = .Some(v)
+            } else if k == "height" && !v.is_empty() {
+                height = .Some(v)
+            } else if k == "link" && !v.is_empty() {
+                link = .Some(v)
+            } else if k == "role" {
+                for r in v.split(" ") {
+                    let rt: str = trim_ascii(r)
+                    if !rt.is_empty() {
+                        roles.push(move rt)
+                    }
+                }
+            }
+        } else {
+            let v: str = unquote_attr_val(p)
+            if pos_idx == 0u64 && !v.is_empty() {
+                alt = .Some(v)
+            } else if pos_idx == 1u64 && !v.is_empty() {
+                width = .Some(v)
+            } else if pos_idx == 2u64 && !v.is_empty() {
+                height = .Some(v)
+            }
+            pos_idx += 1u64
+        }
+    }
+    let resolved_alt: str = match alt {
+        .Some(a) => a,
+        .None => default_image_alt(target),
+    }
+    (move resolved_alt, move width, move height, move link, move roles)
+}
+
+/// Derives a fallback alt text from an image filename (basename without extension).
+priv fn default_image_alt(target: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..target.len() {
+        if target.byte(i) == 47u8 || target.byte(i) == 92u8 {
+            start = i + 1u64
+        }
+    }
+    let end: u64 = target.len()
+    let k: u64 = end
+    while k > start {
+        k -= 1u64
+        if target.byte(k) == 46u8 {
+            end = k
+            break
+        }
+    }
+    safe_slice(target, start, end)
+}
+
+/// Checks if byte `b` is allowed inside an unbracketed auto-URL.
+priv fn is_url_body_byte(b: u8) -> bool {
+    b > 32u8 && b != 60u8 && b != 62u8 && b != 91u8 && b != 93u8 && b != 34u8 && b != 39u8 && b != 127u8
+}
+
+/// Scans an inline macro `prefix:target[content]` starting at `pos`.
+/// Returns `.Some(MacroHit)` or `.None`.
+priv fn scan_inline_macro(s: str, pos: u64, prefix: str) -> Option<MacroHit> {
+    if !starts_with_at(s, pos, prefix) {
+        return .None
+    }
+    let t_start: u64 = pos + prefix.len()
+    let n: u64 = s.len()
+    // Reject double-colon block macros like `image::foo[]` here.
+    if t_start < n && s.byte(t_start) == 58u8 {
+        return .None
+    }
+    let i: u64 = t_start
+    while i < n && s.byte(i) != 91u8 && !is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= n || s.byte(i) != 91u8 {
+        return .None
+    }
+    let close_opt: Option<u64> = find_closing_bracket(s, i)
+    let .Some(close_b) = close_opt else { return .None }
+    let target: str = safe_slice(s, t_start, i)
+    let content: str = unescape_bracket_text(safe_slice(s, i + 1u64, close_b))
+    .Some(MacroHit { target: move target, content: move content, end_pos: close_b + 1u64 })
+}
+
+/// Core recursive inline parser bounded by `max_depth`.
+priv fn parse_inlines_inner(src: str, depth: u64, mut st: InlineState) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    if src.is_empty() {
+        return out
+    }
+    let max_depth: u64 = st.opts.effective_max_depth()
+    if depth >= max_depth {
+        out.push(.Text(src.clone()))
+        return out
+    }
+    let n: u64 = src.len()
+    let txt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+
+    while i < n {
+        let b: u8 = src.byte(i)
+
+        // 1. Hard line break ` +\n`
+        if b == 32u8 && i + 2u64 < n && src.byte(i + 1u64) == 43u8 && src.byte(i + 2u64) == 10u8 {
+            flush_text(mut txt, mut out)
+            out.push(.HardBreak)
+            i += 3u64
+            continue
+        }
+
+        // 2. Soft line break `\n`
+        if b == 10u8 {
+            flush_text(mut txt, mut out)
+            out.push(.SoftBreak)
+            i += 1u64
+            continue
+        }
+
+        // 3. Backslash escapes for AsciiDoc inline syntax
+        if b == 92u8 && i + 1u64 < n {
+            let nxt: u8 = src.byte(i + 1u64)
+            // Escaped inline formatting or macro start
+            if nxt == 42u8 || nxt == 95u8 || nxt == 96u8 || nxt == 35u8 || nxt == 94u8
+                || nxt == 126u8 || nxt == 43u8 || nxt == 60u8 || nxt == 91u8 || nxt == 123u8
+            {
+                txt.push_byte(nxt)
+                i += 2u64
+                continue
+            }
+            if starts_with_at(src, i + 1u64, "https://")
+                || starts_with_at(src, i + 1u64, "http://")
+                || starts_with_at(src, i + 1u64, "link:")
+                || starts_with_at(src, i + 1u64, "mailto:")
+                || starts_with_at(src, i + 1u64, "image:")
+                || starts_with_at(src, i + 1u64, "xref:")
+                || starts_with_at(src, i + 1u64, "footnote:")
+                || starts_with_at(src, i + 1u64, "kbd:")
+                || starts_with_at(src, i + 1u64, "btn:")
+                || starts_with_at(src, i + 1u64, "menu:")
+                || starts_with_at(src, i + 1u64, "pass:")
+            {
+                // Consume backslash and emit the first letter literally so the macro doesn't trigger.
+                txt.push_byte(nxt)
+                i += 2u64
+                continue
+            }
+            if st.opts.smart_replacements && (
+                starts_with_at(src, i + 1u64, "(C)")
+                    || starts_with_at(src, i + 1u64, "(R)")
+                    || starts_with_at(src, i + 1u64, "(TM)")
+                    || starts_with_at(src, i + 1u64, "->")
+                    || starts_with_at(src, i + 1u64, "<-")
+                    || starts_with_at(src, i + 1u64, "=>")
+                    || starts_with_at(src, i + 1u64, "<=")
+                    || starts_with_at(src, i + 1u64, "--")
+                    || starts_with_at(src, i + 1u64, "...")
+            ) {
+                txt.push_byte(nxt)
+                i += 2u64
+                continue
+            }
+        }
+
+        // 3b. Deferred built-in character replacement attributes `{name}` (emitted literally so
+        // `{backslash}`, `{asterisk}`, `{backtick}`, etc. never trigger escapes or formatting).
+        if b == 123u8 {
+            match scan_attr_ref(src, i) {
+                .Some((name, end_pos)) => {
+                    let key: str = to_ascii_lower(name)
+                    if is_builtin_char_attr(key) && !st.attrs.is_explicitly_unset(key) {
+                        if lookup_builtin_attr(key) is .Some(val) {
+                            txt.push_str(val)
+                            i = end_pos
+                            continue
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        // 4. Inline passthrough macro `pass:[...]` / `pass:<subs>[...]`
+        if b == 112u8 && starts_with_at(src, i, "pass:") {
+            if scan_inline_macro(src, i, "pass:") is .Some(m) {
+                flush_text(mut txt, mut out)
+                let has_q: bool = m.target.contains("q")
+                let has_c: bool = m.target.contains("c")
+                if has_q {
+                    let sub_nodes: Vec<Inline> = parse_inlines_inner(m.content, depth + 1u64, mut st)
+                    for sn in move sub_nodes {
+                        out.push(move sn)
+                    }
+                } else {
+                    out.push(.Passthrough { raw: m.content, escape_html: has_c })
+                }
+                i = m.end_pos
+                continue
+            }
+        }
+
+        // 5. Triple/double/single plus passthrough (`+++raw+++`, `++raw++`, `+raw+`)
+        if b == 43u8 {
+            if i + 2u64 < n && src.byte(i + 1u64) == 43u8 && src.byte(i + 2u64) == 43u8 {
+                if find_str_from(src, "+++", i + 3u64) is .Some(close_p) {
+                    flush_text(mut txt, mut out)
+                    let raw: str = safe_slice(src, i + 3u64, close_p)
+                    out.push(.Passthrough { raw, escape_html: false })
+                    i = close_p + 3u64
+                    continue
+                }
+            } else if i + 1u64 < n && src.byte(i + 1u64) == 43u8 {
+                if find_unconstrained_close(src, i + 2u64, 43u8) is .Some(close_p) {
+                    flush_text(mut txt, mut out)
+                    let raw: str = safe_slice(src, i + 2u64, close_p)
+                    out.push(.Passthrough { raw, escape_html: true })
+                    i = close_p + 2u64
+                    continue
+                }
+            } else if is_constrained_before(src, i) {
+                if find_constrained_close(src, i + 1u64, 43u8) is .Some(close_p) {
+                    flush_text(mut txt, mut out)
+                    let raw: str = safe_slice(src, i + 1u64, close_p)
+                    out.push(.Passthrough { raw, escape_html: true })
+                    i = close_p + 1u64
+                    continue
+                }
+            }
+        }
+
+        // 6. Inline anchor `[[id]]` or `[[id,reftext]]`
+        if b == 91u8 && i + 1u64 < n && src.byte(i + 1u64) == 91u8 {
+            if find_str_from(src, "]]", i + 2u64) is .Some(close_a) {
+                let body: str = trim_ascii(safe_slice(src, i + 2u64, close_a))
+                if !body.is_empty() && (is_ascii_alpha(body.byte(0u64)) || body.byte(0u64) == 95u8) {
+                    let aid: str = body.clone()
+                    let reftext: Option<str> = .None
+                    if find_byte_from(body, 44u8, 0u64) is .Some(comma) {
+                        aid = trim_ascii(safe_slice(body, 0u64, comma))
+                        let rt: str = trim_ascii(safe_slice(body, comma + 1u64, body.len()))
+                        if !rt.is_empty() {
+                            reftext = .Some(rt)
+                        }
+                    }
+                    if !aid.contains(" ") && !aid.contains("\n") {
+                        flush_text(mut txt, mut out)
+                        out.push(.Anchor { id: aid, reftext })
+                        i = close_a + 2u64
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 7. Cross-reference `<<target>>` / `<<target,label>>` and callout marker `<1>`
+        if b == 60u8 {
+            if i + 1u64 < n && src.byte(i + 1u64) == 60u8 && (i + 2u64 >= n || src.byte(i + 2u64) != 60u8) {
+                if find_str_from(src, ">>", i + 2u64) is .Some(close_x) {
+                    let body: str = safe_slice(src, i + 2u64, close_x)
+                    if !body.is_empty() && !body.contains("\n") {
+                        let target: str = trim_ascii(body)
+                        let label_opt: Option<Vec<Inline>> = .None
+                        if find_byte_from(body, 44u8, 0u64) is .Some(comma) {
+                            target = trim_ascii(safe_slice(body, 0u64, comma))
+                            let lbl_s: str = trim_ascii(safe_slice(body, comma + 1u64, body.len()))
+                            if !lbl_s.is_empty() {
+                                label_opt = .Some(parse_inlines_inner(lbl_s, depth + 1u64, mut st))
+                            }
+                        }
+                        if !target.is_empty() {
+                            flush_text(mut txt, mut out)
+                            out.push(.Xref { target, label: label_opt, resolved_label: .None })
+                            i = close_x + 2u64
+                            continue
+                        }
+                    }
+                }
+            }
+            // Callout marker `<1>`, `<2>`, ...
+            if i + 2u64 < n && is_ascii_digit(src.byte(i + 1u64)) && (i == 0u64 || !is_ascii_alnum(src.byte(i - 1u64))) {
+                let j: u64 = i + 1u64
+                while j < n && is_ascii_digit(src.byte(j)) {
+                    j += 1u64
+                }
+                if j < n && src.byte(j) == 62u8 {
+                    let num_s: str = safe_slice(src, i + 1u64, j)
+                    if parse_u64_ascii(num_s) is .Some(num) {
+                        if num > 0u64 {
+                            flush_text(mut txt, mut out)
+                            out.push(.CalloutRef { number: num })
+                            i = j + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7b. Footnote macro (`footnote:[text]`, `footnote:id[text]`, `footnote:id[]`) —
+        // in AsciiDoc, footnotes attach directly to words without preceding whitespace.
+        if b == 102u8 && starts_with_at(src, i, "footnote:") {
+            if scan_inline_macro(src, i, "footnote:") is .Some(m) {
+                flush_text(mut txt, mut out)
+                let id_trimmed: str = trim_ascii(m.target)
+                let body_trimmed: str = trim_ascii(m.content)
+                if !id_trimmed.is_empty() && body_trimmed.is_empty() {
+                    match st.named_footnotes.get_cloned_str(id_trimmed) {
+                        .Some(num) => {
+                            out.push(.FootnoteRef {
+                                number: num,
+                                id: .Some(id_trimmed),
+                                is_backref: true,
+                            })
+                        }
+                        .None => {
+                            let num: u64 = st.footnotes.len() + 1u64
+                            out.push(.FootnoteRef {
+                                number: num,
+                                id: .Some(id_trimmed),
+                                is_backref: true,
+                            })
+                        }
+                    }
+                } else {
+                    let num: u64 = st.footnotes.len() + 1u64
+                    let fn_inlines: Vec<Inline> = parse_inlines_inner(m.content, depth + 1u64, mut st)
+                    let id_opt: Option<str> = if id_trimmed.is_empty() {
+                        .None
+                    } else {
+                        st.named_footnotes.insert(id_trimmed.clone(), num)
+                        .Some(id_trimmed)
+                    }
+                    st.footnotes.push(FootnoteDef {
+                        number: num,
+                        id: id_opt.clone(),
+                        inlines: fn_inlines,
+                    })
+                    out.push(.FootnoteRef {
+                        number: num,
+                        id: id_opt,
+                        is_backref: false,
+                    })
+                }
+                i = m.end_pos
+                continue
+            }
+        }
+
+        // 8. Inline macros (`link:`, `mailto:`, `image:`, `xref:`, `kbd:`, `btn:`, `menu:`)
+        if is_ascii_alpha(b) && (i == 0u64 || !is_ascii_alnum(src.byte(i - 1u64))) {
+            // Auto-URL (`https://`, `http://`, `ftp://`, `irc://`)
+            if starts_with_at(src, i, "https://")
+                || starts_with_at(src, i, "http://")
+                || starts_with_at(src, i, "ftp://")
+                || starts_with_at(src, i, "irc://")
+            {
+                let u_end: u64 = i
+                while u_end < n && is_url_body_byte(src.byte(u_end)) {
+                    u_end += 1u64
+                }
+                if u_end < n && src.byte(u_end) == 91u8 {
+                    if find_closing_bracket(src, u_end) is .Some(close_b) {
+                        let target: str = safe_slice(src, i, u_end)
+                        let attr_s: str = unescape_bracket_text(safe_slice(src, u_end + 1u64, close_b))
+                        let (lbl_raw, new_win, roles) = parse_link_attrlist(attr_s)
+                        let lbl_inlines: Vec<Inline> = if lbl_raw.is_empty() {
+                            [Inline.Text(target.clone())]
+                        } else {
+                            parse_inlines_inner(lbl_raw, depth + 1u64, mut st)
+                        }
+                        flush_text(mut txt, mut out)
+                        out.push(.Link {
+                            target,
+                            label: lbl_inlines,
+                            is_mailto: false,
+                            new_window: new_win,
+                            roles,
+                        })
+                        i = close_b + 1u64
+                        continue
+                    }
+                }
+                // Bare auto-URL: trim trailing sentence punctuation.
+                let clean_end: u64 = u_end
+                while clean_end > i {
+                    let last_c: u8 = src.byte(clean_end - 1u64)
+                    if last_c == 46u8 || last_c == 44u8 || last_c == 59u8 || last_c == 58u8
+                        || last_c == 33u8 || last_c == 63u8
+                    {
+                        clean_end -= 1u64
+                    } else if last_c == 41u8 {
+                        // Trim trailing `)` only if unmatched in URL.
+                        let opens: u64 = 0u64
+                        let closes: u64 = 0u64
+                        for k in i..clean_end {
+                            if src.byte(k) == 40u8 { opens += 1u64 }
+                            if src.byte(k) == 41u8 { closes += 1u64 }
+                        }
+                        if closes > opens {
+                            clean_end -= 1u64
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if clean_end > i + 8u64 {
+                    let url_s: str = safe_slice(src, i, clean_end)
+                    flush_text(mut txt, mut out)
+                    out.push(.Link {
+                        target: url_s.clone(),
+                        label: [Inline.Text(url_s)],
+                        is_mailto: false,
+                        new_window: false,
+                        roles: [],
+                    })
+                    i = clean_end
+                    continue
+                }
+            }
+
+            // `link:target[label]`
+            if b == 108u8 && starts_with_at(src, i, "link:") {
+                if scan_inline_macro(src, i, "link:") is .Some(m) {
+                    let (lbl_raw, new_win, roles) = parse_link_attrlist(m.content)
+                    let lbl_inlines: Vec<Inline> = if lbl_raw.is_empty() {
+                        [Inline.Text(m.target.clone())]
+                    } else {
+                        parse_inlines_inner(lbl_raw, depth + 1u64, mut st)
+                    }
+                    flush_text(mut txt, mut out)
+                    out.push(.Link {
+                        target: m.target,
+                        label: lbl_inlines,
+                        is_mailto: false,
+                        new_window: new_win,
+                        roles,
+                    })
+                    i = m.end_pos
+                    continue
+                }
+            }
+
+            // `mailto:addr[label]`
+            if b == 109u8 && starts_with_at(src, i, "mailto:") {
+                if scan_inline_macro(src, i, "mailto:") is .Some(m) {
+                    let (lbl_raw, new_win, roles) = parse_link_attrlist(m.content)
+                    let addr: str = m.target
+                    let lbl_inlines: Vec<Inline> = if lbl_raw.is_empty() {
+                        [Inline.Text(addr.clone())]
+                    } else {
+                        parse_inlines_inner(lbl_raw, depth + 1u64, mut st)
+                    }
+                    flush_text(mut txt, mut out)
+                    out.push(.Link {
+                        target: "mailto:$addr",
+                        label: lbl_inlines,
+                        is_mailto: true,
+                        new_window: new_win,
+                        roles,
+                    })
+                    i = m.end_pos
+                    continue
+                }
+            }
+
+            // `image:target[alt,width,height]`
+            if b == 105u8 && starts_with_at(src, i, "image:") {
+                if scan_inline_macro(src, i, "image:") is .Some(m) {
+                    let (alt, width, height, _link, roles) = parse_image_attrlist(m.content, m.target)
+                    flush_text(mut txt, mut out)
+                    out.push(.InlineImage { target: m.target, alt, width, height, roles })
+                    i = m.end_pos
+                    continue
+                }
+            }
+
+            // `xref:target[label]`
+            if b == 120u8 && starts_with_at(src, i, "xref:") {
+                if scan_inline_macro(src, i, "xref:") is .Some(m) {
+                    let lbl_opt: Option<Vec<Inline>> = if trim_ascii(m.content).is_empty() {
+                        .None
+                    } else {
+                        .Some(parse_inlines_inner(m.content, depth + 1u64, mut st))
+                    }
+                    flush_text(mut txt, mut out)
+                    out.push(.Xref { target: m.target, label: lbl_opt, resolved_label: .None })
+                    i = m.end_pos
+                    continue
+                }
+            }
+
+            // `kbd:[Ctrl+C]`
+            if b == 107u8 && starts_with_at(src, i, "kbd:") {
+                if scan_inline_macro(src, i, "kbd:") is .Some(m) {
+                    if m.target.is_empty() {
+                        let keys: Vec<str> = parse_kbd_keys(m.content)
+                        flush_text(mut txt, mut out)
+                        out.push(.Kbd { keys })
+                        i = m.end_pos
+                        continue
+                    }
+                }
+            }
+
+            // `btn:[Save]`
+            if b == 98u8 && starts_with_at(src, i, "btn:") {
+                if scan_inline_macro(src, i, "btn:") is .Some(m) {
+                    if m.target.is_empty() {
+                        flush_text(mut txt, mut out)
+                        out.push(.Button { label: trim_ascii(m.content) })
+                        i = m.end_pos
+                        continue
+                    }
+                }
+            }
+
+            // `menu:File[New > Project]`
+            if b == 109u8 && starts_with_at(src, i, "menu:") {
+                if scan_inline_macro(src, i, "menu:") is .Some(m) {
+                    if !m.target.is_empty() {
+                        let items: Vec<str> = []
+                        let raw_parts: Vec<str> = m.content.split(">")
+                        for rp in raw_parts {
+                            let pt: str = trim_ascii(rp)
+                            if !pt.is_empty() {
+                                items.push(move pt)
+                            }
+                        }
+                        flush_text(mut txt, mut out)
+                        out.push(.Menu { root: m.target, items })
+                        i = m.end_pos
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 9. Role/ID attributed span (`[.red]#text#`, `[#id.bold]*text*`, `[.em]_text_`, `[.c]`mono``)
+        if b == 91u8 {
+            if find_closing_bracket(src, i) is .Some(close_b) {
+                let inside: str = safe_slice(src, i + 1u64, close_b)
+                let after: u64 = close_b + 1u64
+                if after < n {
+                    let qch: u8 = src.byte(after)
+                    if qch == 35u8 || qch == 42u8 || qch == 95u8 || qch == 96u8 {
+                        if parse_inline_role_shorthand(inside) is .Some(rh) {
+                            let is_double: bool = after + 1u64 < n && src.byte(after + 1u64) == qch
+                            let close_q_opt: Option<u64> = if is_double {
+                                find_unconstrained_close(src, after + 2u64, qch)
+                            } else {
+                                find_constrained_close(src, after + 1u64, qch)
+                            }
+                            if close_q_opt is .Some(close_q) {
+                                let inner_start: u64 = if is_double { after + 2u64 } else { after + 1u64 }
+                                let next_pos: u64 = if is_double { close_q + 2u64 } else { close_q + 1u64 }
+                                let inner_s: str = safe_slice(src, inner_start, close_q)
+                                let qkind: QuoteKind = match qch {
+                                    35u8 => .Span,
+                                    42u8 => .Strong,
+                                    95u8 => .Emphasis,
+                                    _ => .Monospace,
+                                }
+                                flush_text(mut txt, mut out)
+                                let children: Vec<Inline> = parse_inlines_inner(inner_s, depth + 1u64, mut st)
+                                out.push(.Formatted {
+                                    kind: qkind,
+                                    id: rh.id,
+                                    roles: rh.roles,
+                                    children,
+                                })
+                                i = next_pos
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 10. Formatting quotes: unconstrained (`**`, `__`, ```` `` ````, `##`) and constrained (`*`, `_`, `` ` ``, `#`)
+        if b == 42u8 || b == 95u8 || b == 96u8 || b == 35u8 {
+            let qkind: QuoteKind = match b {
+                42u8 => .Strong,
+                95u8 => .Emphasis,
+                96u8 => .Monospace,
+                _ => .Mark,
+            }
+            if i + 1u64 < n && src.byte(i + 1u64) == b {
+                if find_unconstrained_close(src, i + 2u64, b) is .Some(close_q) {
+                    let inner_s: str = safe_slice(src, i + 2u64, close_q)
+                    flush_text(mut txt, mut out)
+                    let children: Vec<Inline> = parse_inlines_inner(inner_s, depth + 1u64, mut st)
+                    out.push(.Formatted { kind: qkind, id: .None, roles: [], children })
+                    i = close_q + 2u64
+                    continue
+                }
+            } else if is_constrained_before(src, i) {
+                if find_constrained_close(src, i + 1u64, b) is .Some(close_q) {
+                    let inner_s: str = safe_slice(src, i + 1u64, close_q)
+                    flush_text(mut txt, mut out)
+                    let children: Vec<Inline> = parse_inlines_inner(inner_s, depth + 1u64, mut st)
+                    out.push(.Formatted { kind: qkind, id: .None, roles: [], children })
+                    i = close_q + 1u64
+                    continue
+                }
+            }
+        }
+
+        // 11. Superscript `^sup^` and Subscript `~sub~`
+        if b == 94u8 || b == 126u8 {
+            if find_sup_sub_close(src, i + 1u64, b) is .Some(close_s) {
+                let inner_s: str = safe_slice(src, i + 1u64, close_s)
+                let qkind: QuoteKind = if b == 94u8 { .Superscript } else { .Subscript }
+                flush_text(mut txt, mut out)
+                let children: Vec<Inline> = parse_inlines_inner(inner_s, depth + 1u64, mut st)
+                out.push(.Formatted { kind: qkind, id: .None, roles: [], children })
+                i = close_s + 1u64
+                continue
+            }
+        }
+
+        // 12. Typographic replacements
+        if st.opts.smart_replacements {
+            if b == 40u8 {
+                if starts_with_at(src, i, "(C)") {
+                    txt.push_str("\u{00A9}")
+                    i += 3u64
+                    continue
+                }
+                if starts_with_at(src, i, "(R)") {
+                    txt.push_str("\u{00AE}")
+                    i += 3u64
+                    continue
+                }
+                if starts_with_at(src, i, "(TM)") {
+                    txt.push_str("\u{2122}")
+                    i += 4u64
+                    continue
+                }
+            }
+            if b == 46u8 && starts_with_at(src, i, "...") {
+                txt.push_str("\u{2026}")
+                i += 3u64
+                continue
+            }
+            if b == 45u8 {
+                if starts_with_at(src, i, "->") {
+                    txt.push_str("\u{2192}")
+                    i += 2u64
+                    continue
+                }
+                // Em-dash `--` (between spaces or between word chars, never part of `---`)
+                if i + 1u64 < n && src.byte(i + 1u64) == 45u8
+                    && (i + 2u64 >= n || src.byte(i + 2u64) != 45u8)
+                    && (i == 0u64 || src.byte(i - 1u64) != 45u8)
+                {
+                    let surrounded_ws: bool = (i > 0u64 && is_ascii_hspace(src.byte(i - 1u64)))
+                        && (i + 2u64 < n && is_ascii_hspace(src.byte(i + 2u64)))
+                    let surrounded_word: bool = (i > 0u64 && is_ascii_alnum(src.byte(i - 1u64)))
+                        && (i + 2u64 < n && is_ascii_alnum(src.byte(i + 2u64)))
+                    if surrounded_ws || surrounded_word {
+                        txt.push_str("\u{2014}")
+                        i += 2u64
+                        continue
+                    }
+                }
+            }
+            if b == 60u8 {
+                if starts_with_at(src, i, "<-") {
+                    txt.push_str("\u{2190}")
+                    i += 2u64
+                    continue
+                }
+                if starts_with_at(src, i, "<=") {
+                    txt.push_str("\u{21D0}")
+                    i += 2u64
+                    continue
+                }
+            }
+            if b == 61u8 && starts_with_at(src, i, "=>") {
+                txt.push_str("\u{21D2}")
+                i += 2u64
+                continue
+            }
+        }
+
+        txt.push_byte(b)
+        i += 1u64
+    }
+
+    flush_text(mut txt, mut out)
+    out
+}
+
+/// Parses inline AsciiDoc markup in `src` (expanding attributes outside raw passthroughs).
+priv fn parse_inlines_with_state(src: str, mut st: InlineState) -> Vec<Inline> {
+    let expanded: str = expand_attrs_outside_passthrough(
+        src,
+        st.attrs,
+        st.opts.effective_max_attr_depth(),
+        mut st.warnings,
+    )
+    parse_inlines_inner(expanded, 0u64, mut st)
+}
+
+/// Extracts plain unformatted text from a list of inline AST nodes (used for section IDs and TOC).
+pub fn inlines_to_plain_text(inlines: Vec<Inline>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    collect_plain_text(inlines, mut out, 0u64)
+    bytes_to_str(move out)
+}
+
+/// Recursive helper collecting plain text from `inlines`.
+priv fn collect_plain_text(inlines: Vec<Inline>, mut out: std.bytes.Bytes, depth: u64) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    for inl in inlines {
+        match inl {
+            .Text(s) => out.push_str(s),
+            .HardBreak | .SoftBreak => out.push_byte(32u8),
+            .Passthrough { raw, .. } => out.push_str(raw),
+            .Formatted { children, .. } => collect_plain_text(children, mut out, depth + 1u64),
+            .Link { label, .. } => collect_plain_text(label, mut out, depth + 1u64),
+            .InlineImage { alt, .. } => out.push_str(alt),
+            .Xref { target, label, resolved_label } => {
+                match label {
+                    .Some(ls) => collect_plain_text(ls, mut out, depth + 1u64),
+                    .None => {
+                        match resolved_label {
+                            .Some(rl) => out.push_str(rl),
+                            .None => out.push_str(target),
+                        }
+                    }
+                }
+            }
+            .Anchor { .. } => {}
+            .FootnoteRef { .. } => {}
+            .Kbd { keys } => {
+                for ki in 0u64..keys.len() {
+                    if ki > 0u64 {
+                        out.push_byte(43u8)
+                    }
+                    out.push_str(keys[ki])
+                }
+            }
+            .Button { label } => out.push_str(label),
+            .Menu { root, items } => {
+                out.push_str(root)
+                for it in items {
+                    out.push_str(" > ")
+                    out.push_str(it)
+                }
+            }
+            .CalloutRef { number } => {
+                out.push_byte(40u8)
+                out.push_u64(number)
+                out.push_byte(41u8)
+            }
+        }
+    }
+}

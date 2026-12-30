@@ -1,0 +1,1120 @@
+/// Document attributes, built-in character replacement attributes, cycle-safe `{attr}`
+/// substitution, document header parsing (title, authors, revision), and conditional
+/// directive preprocessor (`ifdef`, `ifndef`, `ifeval`, `endif`, and in-memory `include::`).
+namespace asciidoc
+
+/// Result of preprocessing an AsciiDoc source document.
+pub struct PreprocessResult {
+    /// Preprocessed lines ready for header and block parsing.
+    pub lines: Vec<str>,
+    /// Diagnostics emitted during preprocessing (unterminated conditionals, include errors, etc.).
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Conditional nesting frame used by the preprocessor.
+priv struct CondFrame {
+    priv active: bool,
+    priv target: str,
+    priv line: u64,
+}
+
+/// Result of parsing an attribute entry (`:name: val`, `:!name:`, `:name!:`).
+priv struct ParsedAttrEntry {
+    priv name: str,
+    priv value: Option<str>,
+    priv next_idx: u64,
+}
+
+/// Returns the value of an AsciiDoc built-in attribute (input `key` must be lowercase ASCII),
+/// or `.None` if `key` is not a built-in attribute.
+pub fn lookup_builtin_attr(key: str) -> Option<str> {
+    match key {
+        "empty" => .Some(""),
+        "blank" => .Some(""),
+        "sp" => .Some(" "),
+        "nbsp" => .Some("\u{00A0}"),
+        "zwsp" => .Some("\u{200B}"),
+        "wj" => .Some("\u{2060}"),
+        "apos" => .Some("'"),
+        "quot" => .Some("\""),
+        "lsquo" => .Some("\u{2018}"),
+        "rsquo" => .Some("\u{2019}"),
+        "ldquo" => .Some("\u{201C}"),
+        "rdquo" => .Some("\u{201D}"),
+        "deg" => .Some("\u{00B0}"),
+        "plus" => .Some("+"),
+        "brvbar" => .Some("\u{00A6}"),
+        "vbar" => .Some("|"),
+        "amp" => .Some("&"),
+        "lt" => .Some("<"),
+        "gt" => .Some(">"),
+        "startsb" => .Some("["),
+        "endsb" => .Some("]"),
+        "caret" => .Some("^"),
+        "asterisk" => .Some("*"),
+        "tilde" => .Some("~"),
+        "backslash" => .Some("\\"),
+        "backtick" => .Some("`"),
+        "two-colons" => .Some("::"),
+        "two-semicolons" => .Some(";;"),
+        "cpp" => .Some("C++"),
+        "pp" => .Some("++"),
+        "idprefix" => .Some("_"),
+        "idseparator" => .Some("_"),
+        "sectids" => .Some(""),
+        "toclevels" => .Some("2"),
+        "toc-title" => .Some("Table of Contents"),
+        "note-caption" => .Some("Note"),
+        "tip-caption" => .Some("Tip"),
+        "important-caption" => .Some("Important"),
+        "warning-caption" => .Some("Warning"),
+        "caution-caption" => .Some("Caution"),
+        "example-caption" => .Some("Example"),
+        "figure-caption" => .Some("Figure"),
+        "table-caption" => .Some("Table"),
+        "appendix-caption" => .Some("Appendix"),
+        "attribute-missing" => .Some("skip"),
+        _ => .None,
+    }
+}
+
+/// Resolves attribute `name` against `attrs`, respecting explicit unsets and built-in defaults.
+pub fn resolve_attr_value(attrs: AttrTable, name: str) -> Option<str> {
+    let key: str = to_ascii_lower(trim_ascii(name))
+    if key.is_empty() {
+        return .None
+    }
+    if attrs.is_explicitly_unset(key) {
+        return .None
+    }
+    match attrs.get(key) {
+        .Some(v) => .Some(v),
+        .None => lookup_builtin_attr(key),
+    }
+}
+
+/// Returns `true` if attribute `name` is defined (either in `attrs` or as a non-unset built-in).
+pub fn is_attr_defined(attrs: AttrTable, name: str) -> bool {
+    resolve_attr_value(attrs, name).is_some()
+}
+
+/// Returns `true` if `b` is a valid starting byte of an AsciiDoc attribute name (`[A-Za-z0-9_]`).
+priv fn is_attr_name_start(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95u8
+}
+
+/// Returns `true` if `b` is a valid continuation byte of an AsciiDoc attribute name (`[A-Za-z0-9_-]`).
+priv fn is_attr_name_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95u8 || b == 45u8
+}
+
+/// Checks if `name` is a valid AsciiDoc attribute name.
+priv fn is_valid_attr_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    if !is_attr_name_start(name.byte(0u64)) {
+        return false
+    }
+    for i in 1u64..name.len() {
+        if !is_attr_name_char(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Scans a `{name}` attribute reference starting at `pos` (where `s.byte(pos) == '{'`).
+/// Returns `.Some((name, end_pos_exclusive))` if valid, else `.None`.
+priv fn scan_attr_ref(s: str, pos: u64) -> Option<(str, u64)> {
+    let n: u64 = s.len()
+    if pos + 2u64 >= n || s.byte(pos) != 123u8 {
+        return .None
+    }
+    if !is_attr_name_start(s.byte(pos + 1u64)) {
+        return .None
+    }
+    let j: u64 = pos + 2u64
+    while j < n && is_attr_name_char(s.byte(j)) {
+        j += 1u64
+    }
+    if j < n && s.byte(j) == 125u8 {
+        let name: str = safe_slice(s, pos + 1u64, j)
+        return .Some((move name, j + 1u64))
+    }
+    .None
+}
+
+/// Returns `true` if `visited` already contains `key`.
+priv fn vec_contains_str(xs: Vec<str>, key: str) -> bool {
+    for x in xs {
+        if x == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `key` (lowercase ASCII) is a built-in AsciiDoc character replacement attribute.
+priv fn is_builtin_char_attr(key: str) -> bool {
+    match key {
+        "empty" | "blank" | "sp" | "nbsp" | "zwsp" | "wj" | "apos" | "quot"
+        | "lsquo" | "rsquo" | "ldquo" | "rdquo" | "deg" | "plus" | "brvbar"
+        | "vbar" | "amp" | "lt" | "gt" | "startsb" | "endsb" | "caret"
+        | "asterisk" | "tilde" | "backslash" | "backtick" | "two-colons"
+        | "two-semicolons" | "cpp" | "pp" => true,
+        _ => false,
+    }
+}
+
+/// Internal recursive attribute substitution with cycle detection and depth guard.
+/// When `defer_char_builtins` is `true`, built-in character attributes not overridden by the user
+/// are left intact so the inline parser emits them verbatim without triggering escapes or quotes.
+priv fn subst_attrs_inner(
+    text: str,
+    attrs: AttrTable,
+    max_depth: u64,
+    depth: u64,
+    defer_char_builtins: bool,
+    mut visited: Vec<str>,
+    mut warnings: Vec<Diagnostic>,
+) -> str {
+    let n: u64 = text.len()
+    let has_brace: bool = for k in 0u64..n {
+        if text.byte(k) == 123u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_brace {
+        return text.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        // Escaped attribute reference `\{name}` -> literal `{name}` (or kept for inline pass).
+        if b == 92u8 && i + 1u64 < n && text.byte(i + 1u64) == 123u8 {
+            match scan_attr_ref(text, i + 1u64) {
+                .Some((_, end_pos)) => {
+                    if defer_char_builtins {
+                        out.push_str(safe_slice(text, i, end_pos))
+                    } else {
+                        out.push_str(safe_slice(text, i + 1u64, end_pos))
+                    }
+                    i = end_pos
+                    continue
+                }
+                .None => {}
+            }
+        }
+        if b == 123u8 {
+            match scan_attr_ref(text, i) {
+                .Some((name, end_pos)) => {
+                    let key: str = to_ascii_lower(name)
+                    if defer_char_builtins && !attrs.is_set(key) && !attrs.is_explicitly_unset(key) && is_builtin_char_attr(key) {
+                        out.push_str(safe_slice(text, i, end_pos))
+                        i = end_pos
+                        continue
+                    }
+                    if vec_contains_str(visited, key) {
+                        warnings.push(Diagnostic.new(
+                            .AttributeCycle,
+                            0u64,
+                            "cyclic attribute reference '{$name}'",
+                        ))
+                        out.push_str(safe_slice(text, i, end_pos))
+                        i = end_pos
+                        continue
+                    }
+                    if depth >= max_depth {
+                        warnings.push(Diagnostic.new(
+                            .MaxDepthExceeded,
+                            0u64,
+                            "attribute substitution depth limit exceeded at '{$name}'",
+                        ))
+                        out.push_str(safe_slice(text, i, end_pos))
+                        i = end_pos
+                        continue
+                    }
+                    match resolve_attr_value(attrs, name) {
+                        .Some(val) => {
+                            if val.contains("{") {
+                                visited.push(key)
+                                let expanded: str = subst_attrs_inner(
+                                    val,
+                                    attrs,
+                                    max_depth,
+                                    depth + 1u64,
+                                    defer_char_builtins,
+                                    mut visited,
+                                    mut warnings,
+                                )
+                                let _ = pop_opt(mut visited)
+                                out.push_str(expanded)
+                            } else {
+                                out.push_str(val)
+                            }
+                        }
+                        .None => {
+                            out.push_str(safe_slice(text, i, end_pos))
+                        }
+                    }
+                    i = end_pos
+                    continue
+                }
+                .None => {}
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    bytes_to_str(move out)
+}
+
+/// Expands all `{attr}` references in `text` using `attrs` and AsciiDoc built-ins.
+/// Respects `\{attr}` escapes and guards against cycles (`{a}` -> `{b}` -> `{a}`).
+pub fn substitute_attributes(
+    text: str,
+    attrs: AttrTable,
+    max_depth: u64,
+    mut warnings: Vec<Diagnostic>,
+) -> str {
+    let eff_depth: u64 = if max_depth == 0u64 { 1u64 } else { max_depth }
+    let visited: Vec<str> = []
+    subst_attrs_inner(text, attrs, eff_depth, 0u64, false, mut visited, mut warnings)
+}
+
+/// Expands user-defined `{attr}` references while deferring built-in character replacement
+/// attributes (`{backslash}`, `{asterisk}`, etc.) so inline markup/escape rules don't eat them.
+priv fn substitute_user_attributes(
+    text: str,
+    attrs: AttrTable,
+    max_depth: u64,
+    mut warnings: Vec<Diagnostic>,
+) -> str {
+    let eff_depth: u64 = if max_depth == 0u64 { 1u64 } else { max_depth }
+    let visited: Vec<str> = []
+    subst_attrs_inner(text, attrs, eff_depth, 0u64, true, mut visited, mut warnings)
+}
+
+/// Tries to parse an attribute entry starting at `lines[idx]`.
+/// Supports `:key: value`, `:key:`, `:!key:`, `:key!:`, and multi-line values ending in ` \` or ` + \`.
+priv fn parse_attr_entry(lines: Vec<str>, idx: u64) -> Option<ParsedAttrEntry> {
+    if idx >= lines.len() {
+        return .None
+    }
+    let line: str = lines[idx]
+    let n: u64 = line.len()
+    if n < 3u64 || line.byte(0u64) != 58u8 {
+        return .None
+    }
+    let pos: u64 = 1u64
+    let is_unset: bool = false
+    if pos < n && line.byte(pos) == 33u8 {
+        is_unset = true
+        pos += 1u64
+    }
+    let name_start: u64 = pos
+    if pos >= n || !is_attr_name_start(line.byte(pos)) {
+        return .None
+    }
+    pos += 1u64
+    while pos < n && is_attr_name_char(line.byte(pos)) {
+        pos += 1u64
+    }
+    let name_end: u64 = pos
+    if pos < n && line.byte(pos) == 33u8 {
+        if is_unset {
+            // Both `:!name!:` is malformed.
+            return .None
+        }
+        is_unset = true
+        pos += 1u64
+    }
+    if pos >= n || line.byte(pos) != 58u8 {
+        return .None
+    }
+    let after_colon: u64 = pos + 1u64
+    // Must be end-of-line or followed by space/tab (so `:foo::bar` is not an attribute entry).
+    if after_colon < n && !is_ascii_hspace(line.byte(after_colon)) {
+        return .None
+    }
+    let name: str = safe_slice(line, name_start, name_end)
+    if is_unset {
+        return .Some(ParsedAttrEntry {
+            name: move name,
+            value: .None,
+            next_idx: idx + 1u64,
+        })
+    }
+    let val_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cur_val: str = trim_ascii(safe_slice(line, after_colon, n))
+    let cur_idx: u64 = idx
+    loop {
+        let hard_cont: bool = cur_val.ends_with(" + \\")
+        let soft_cont: bool = !hard_cont && cur_val.ends_with(" \\")
+        if (hard_cont || soft_cont) && cur_idx + 1u64 < lines.len() {
+            if hard_cont {
+                let cut: u64 = if cur_val.len() >= 4u64 { cur_val.len() - 4u64 } else { 0u64 }
+                val_buf.push_str(trim_end_ascii(safe_slice(cur_val, 0u64, cut)))
+                val_buf.push_byte(10u8)
+            } else {
+                let cut: u64 = if cur_val.len() >= 2u64 { cur_val.len() - 2u64 } else { 0u64 }
+                val_buf.push_str(trim_end_ascii(safe_slice(cur_val, 0u64, cut)))
+                val_buf.push_byte(32u8)
+            }
+            cur_idx += 1u64
+            cur_val = trim_ascii(lines[cur_idx])
+        } else {
+            val_buf.push_str(cur_val)
+            break
+        }
+    }
+    .Some(ParsedAttrEntry {
+        name: move name,
+        value: .Some(bytes_to_str(move val_buf)),
+        next_idx: cur_idx + 1u64,
+    })
+}
+
+/// Applies a parsed attribute entry to `attrs`, expanding `{ref}` values with cycle protection.
+priv fn apply_attr_entry(
+    entry: ParsedAttrEntry,
+    mut attrs: AttrTable,
+    max_attr_depth: u64,
+    mut warnings: Vec<Diagnostic>,
+) {
+    match entry.value {
+        .None => {
+            attrs.unset(entry.name)
+        }
+        .Some(raw_val) => {
+            let key: str = to_ascii_lower(trim_ascii(entry.name))
+            let visited: Vec<str> = [key.clone()]
+            let expanded: str = subst_attrs_inner(
+                raw_val,
+                attrs,
+                max_attr_depth,
+                0u64,
+                false,
+                mut visited,
+                mut warnings,
+            )
+            attrs.set(entry.name, expanded)
+        }
+    }
+}
+
+/// Evaluates an `ifdef` or `ifndef` target expression supporting `,` (OR) and `+` (AND).
+priv fn eval_cond_attrs(target: str, is_ifndef: bool, attrs: AttrTable) -> bool {
+    let trimmed: str = trim_ascii(target)
+    if trimmed.is_empty() {
+        return false
+    }
+    let has_plus: bool = trimmed.contains("+")
+    let has_comma: bool = trimmed.contains(",")
+    let matched: bool = if has_plus && !has_comma {
+        // AND: all attributes must be defined.
+        let parts: Vec<str> = trimmed.split("+")
+        for p in parts {
+            let k: str = trim_ascii(p)
+            if k.is_empty() || !is_attr_defined(attrs, k) {
+                break false
+            }
+        } else {
+            true
+        }
+    } else if has_comma {
+        // OR: at least one attribute must be defined.
+        let parts: Vec<str> = trimmed.split(",")
+        for p in parts {
+            let k: str = trim_ascii(p)
+            if !k.is_empty() && is_attr_defined(attrs, k) {
+                break true
+            }
+        } else {
+            false
+        }
+    } else {
+        is_attr_defined(attrs, trimmed)
+    }
+    if is_ifndef { !matched } else { matched }
+}
+
+/// Strips matching outer double or single quotes from an `ifeval` operand, returning `(value, was_quoted)`.
+priv fn parse_ifeval_operand(
+    raw: str,
+    attrs: AttrTable,
+    max_attr_depth: u64,
+    mut warnings: Vec<Diagnostic>,
+) -> (str, bool) {
+    let s: str = trim_ascii(raw)
+    let n: u64 = s.len()
+    if n >= 2u64 {
+        let first: u8 = s.byte(0u64)
+        let last: u8 = s.byte(n - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            let inner: str = safe_slice(s, 1u64, n - 1u64)
+            let expanded: str = substitute_attributes(inner, attrs, max_attr_depth, mut warnings)
+            return (move expanded, true)
+        }
+    }
+    let expanded: str = substitute_attributes(s, attrs, max_attr_depth, mut warnings)
+    (trim_ascii(expanded), false)
+}
+
+/// Finds a comparison operator (`==`, `!=`, `<=`, `>=`, `<`, `>`) outside quotes in `expr`.
+/// Returns `.Some((op_start, op_end, op_str))` or `.None`.
+priv fn find_ifeval_op(expr: str) -> Option<(u64, u64, str)> {
+    let n: u64 = expr.len()
+    let in_quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = expr.byte(i)
+        if in_quote != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == in_quote {
+                in_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            in_quote = b
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < n {
+            let b2: u8 = expr.byte(i + 1u64)
+            if b == 61u8 && b2 == 61u8 { return .Some((i, i + 2u64, "==")) }
+            if b == 33u8 && b2 == 61u8 { return .Some((i, i + 2u64, "!=")) }
+            if b == 60u8 && b2 == 61u8 { return .Some((i, i + 2u64, "<=")) }
+            if b == 62u8 && b2 == 61u8 { return .Some((i, i + 2u64, ">=")) }
+        }
+        if b == 60u8 { return .Some((i, i + 1u64, "<")) }
+        if b == 62u8 { return .Some((i, i + 1u64, ">")) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Compares two strings lexicographically returning `-1`, `0`, or `1`.
+priv fn cmp_str_lex(a: str, b: str) -> i64 {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+    }
+    if a.len() < b.len() { -1i64 } else if a.len() > b.len() { 1i64 } else { 0i64 }
+}
+
+/// Evaluates an `ifeval::[lhs op rhs]` expression.
+priv fn eval_ifeval_expr(
+    expr: str,
+    attrs: AttrTable,
+    max_attr_depth: u64,
+    line_no: u64,
+    mut warnings: Vec<Diagnostic>,
+) -> bool {
+    let op_hit: Option<(u64, u64, str)> = find_ifeval_op(expr)
+    let .Some((op_start, op_end, op)) = op_hit else {
+        warnings.push(Diagnostic.new(.InvalidIfeval, line_no, "invalid ifeval expression: $expr"))
+        return false
+    }
+    let lhs_raw: str = safe_slice(expr, 0u64, op_start)
+    let rhs_raw: str = safe_slice(expr, op_end, expr.len())
+    let (lhs, lhs_q) = parse_ifeval_operand(lhs_raw, attrs, max_attr_depth, mut warnings)
+    let (rhs, rhs_q) = parse_ifeval_operand(rhs_raw, attrs, max_attr_depth, mut warnings)
+
+    if !lhs_q && !rhs_q {
+        match (parse_i64_ascii(lhs), parse_i64_ascii(rhs)) {
+            (.Some(li), .Some(ri)) => {
+                return match op {
+                    "==" => li == ri,
+                    "!=" => li != ri,
+                    "<" => li < ri,
+                    "<=" => li <= ri,
+                    ">" => li > ri,
+                    ">=" => li >= ri,
+                    _ => false,
+                }
+            }
+            _ => {}
+        }
+        let lf: Option<f64> = try { .Some(std.num.parse_f64(lhs)?) } catch { std.Malformed { .. } => .None }
+        let rf: Option<f64> = try { .Some(std.num.parse_f64(rhs)?) } catch { std.Malformed { .. } => .None }
+        match (lf, rf) {
+            (.Some(a), .Some(b)) => {
+                return match op {
+                    "==" => a == b,
+                    "!=" => a != b,
+                    "<" => a < b,
+                    "<=" => a <= b,
+                    ">" => a > b,
+                    ">=" => a >= b,
+                    _ => false,
+                }
+            }
+            _ => {}
+        }
+    }
+    let c: i64 = cmp_str_lex(lhs, rhs)
+    match op {
+        "==" => c == 0i64,
+        "!=" => c != 0i64,
+        "<" => c < 0i64,
+        "<=" => c <= 0i64,
+        ">" => c > 0i64,
+        ">=" => c >= 0i64,
+        _ => false,
+    }
+}
+
+/// Parses a preprocessor directive of form `name::target[content]`.
+/// Returns `.Some((name, target, content))` if the entire trimmed line matches, else `.None`.
+priv fn parse_directive_line(line: str) -> Option<(str, str, str)> {
+    let trimmed: str = trim_end_ascii(line)
+    if !trimmed.ends_with("]") {
+        return .None
+    }
+    let sep_opt: Option<u64> = find_str_from(trimmed, "::", 0u64)
+    let .Some(sep) = sep_opt else { return .None }
+    if sep == 0u64 {
+        return .None
+    }
+    let name: str = safe_slice(trimmed, 0u64, sep)
+    if name != "ifdef" && name != "ifndef" && name != "ifeval" && name != "endif" && name != "include" {
+        return .None
+    }
+    let open_opt: Option<u64> = find_byte_from(trimmed, 91u8, sep + 2u64)
+    let .Some(open_b) = open_opt else { return .None }
+    let target: str = safe_slice(trimmed, sep + 2u64, open_b)
+    let content: str = safe_slice(trimmed, open_b + 1u64, trimmed.len() - 1u64)
+    .Some((move name, move target, move content))
+}
+
+/// Returns `true` if `line` is a delimiter made purely of `ch` with length `>= 4`.
+priv fn is_fence_delim(line: str, ch: u8) -> bool {
+    let t: str = trim_end_ascii(line)
+    if t.len() < 4u64 {
+        return false
+    }
+    for i in 0u64..t.len() {
+        if t.byte(i) != ch {
+            return false
+        }
+    }
+    true
+}
+
+/// Filters included lines by `lines=start..end` or `tag=name` attribute inside `include::target[attrs]`.
+priv fn filter_include_lines(move raw_lines: Vec<str>, attr_text: str) -> Vec<str> {
+    if trim_ascii(attr_text).is_empty() {
+        return raw_lines
+    }
+    let tag_filter: Option<str> = .None
+    let line_start: Option<u64> = .None
+    let line_end: Option<u64> = .None
+    let parts: Vec<str> = attr_text.split(",")
+    for p in parts {
+        let pt: str = trim_ascii(p)
+        if find_byte_from(pt, 61u8, 0u64) is .Some(eq) {
+            let k: str = to_ascii_lower(trim_ascii(safe_slice(pt, 0u64, eq)))
+            let v: str = trim_ascii(safe_slice(pt, eq + 1u64, pt.len()))
+            if k == "tag" {
+                tag_filter = .Some(v)
+            } else if k == "lines" {
+                if find_str_from(v, "..", 0u64) is .Some(dots) {
+                    let a_s: str = safe_slice(v, 0u64, dots)
+                    let b_s: str = safe_slice(v, dots + 2u64, v.len())
+                    line_start = parse_u64_ascii(a_s)
+                    line_end = parse_u64_ascii(b_s)
+                } else {
+                    if parse_u64_ascii(v) is .Some(single) {
+                        line_start = .Some(single)
+                        line_end = .Some(single)
+                    }
+                }
+            }
+        }
+    }
+    let after_lines: Vec<str> = match (line_start, line_end) {
+        (.Some(s), .Some(e)) => {
+            let res: Vec<str> = []
+            for idx in 0u64..raw_lines.len() {
+                let one_based: u64 = idx + 1u64
+                if one_based >= s && one_based <= e {
+                    res.push(raw_lines[idx].clone())
+                }
+            }
+            res
+        }
+        (.Some(s), .None) => {
+            let res: Vec<str> = []
+            for idx in 0u64..raw_lines.len() {
+                if idx + 1u64 >= s {
+                    res.push(raw_lines[idx].clone())
+                }
+            }
+            res
+        }
+        _ => raw_lines,
+    }
+    match tag_filter {
+        .None => after_lines,
+        .Some(tag) => {
+            let start_marker: str = "tag::$tag[]"
+            let end_marker: str = "end::$tag[]"
+            let res: Vec<str> = []
+            let inside: bool = false
+            for l in after_lines {
+                if l.contains(start_marker) {
+                    inside = true
+                    continue
+                }
+                if l.contains(end_marker) {
+                    inside = false
+                    continue
+                }
+                if inside {
+                    res.push(l.clone())
+                }
+            }
+            res
+        }
+    }
+}
+
+/// Internal recursive line preprocessor handling conditionals, attributes, and in-memory includes.
+priv fn preprocess_lines_inner(
+    lines: Vec<str>,
+    opts: ParseOptions,
+    mut attrs: AttrTable,
+    mut out: Vec<str>,
+    mut warnings: Vec<Diagnostic>,
+    mut include_stack: Vec<str>,
+    include_depth: u64,
+) {
+    let cond_stack: Vec<CondFrame> = []
+    let max_depth: u64 = opts.effective_max_depth()
+    let max_attr_depth: u64 = opts.effective_max_attr_depth()
+
+    // Track verbatim / comment delimiters so `:key: val` inside code or comments is ignored.
+    let in_comment_delim: u64 = 0u64
+    let in_verbatim_ch: u8 = 0u8
+    let in_verbatim_len: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let line: str = lines[idx]
+        let line_no: u64 = idx + 1u64
+        let active: bool = if cond_stack.is_empty() {
+            true
+        } else {
+            cond_stack[cond_stack.len() - 1u64].active
+        }
+
+        // Comment block fence (`////`) suppresses directives while active.
+        if active && in_verbatim_ch == 0u8 && is_fence_delim(line, 47u8) {
+            let flen: u64 = trim_end_ascii(line).len()
+            if in_comment_delim == 0u64 {
+                in_comment_delim = flen
+                out.push(line.clone())
+                idx += 1u64
+                continue
+            } else if flen == in_comment_delim {
+                in_comment_delim = 0u64
+                out.push(line.clone())
+                idx += 1u64
+                continue
+            }
+        }
+        if active && in_comment_delim > 0u64 {
+            out.push(line.clone())
+            idx += 1u64
+            continue
+        }
+
+        // Escaped preprocessor directive (`\ifdef::...`, etc.) when active.
+        if active && line.len() > 1u64 && line.byte(0u64) == 92u8 {
+            let rest: str = safe_slice(line, 1u64, line.len())
+            if parse_directive_line(rest).is_some() {
+                out.push(rest)
+                idx += 1u64
+                continue
+            }
+        }
+
+        // Preprocessor directives (`ifdef`, `ifndef`, `ifeval`, `endif`, `include`).
+        let dir_opt: Option<(str, str, str)> = parse_directive_line(line)
+        match dir_opt {
+            .Some((dname, dtarget, dcontent)) => {
+                if dname == "endif" {
+                    if cond_stack.is_empty() {
+                        warnings.push(Diagnostic.new(.UnexpectedEndif, line_no, "unexpected endif::[] without matching conditional"))
+                    } else {
+                        let _ = pop_opt(mut cond_stack)
+                    }
+                    idx += 1u64
+                    continue
+                }
+                if dname == "ifdef" || dname == "ifndef" {
+                    let is_ifndef: bool = dname == "ifndef"
+                    if dcontent.is_empty() {
+                        if cond_stack.len() >= max_depth {
+                            warnings.push(Diagnostic.new(.MaxDepthExceeded, line_no, "conditional nesting depth exceeded"))
+                            idx += 1u64
+                            continue
+                        }
+                        let cond_ok: bool = if active {
+                            eval_cond_attrs(dtarget, is_ifndef, attrs)
+                        } else {
+                            false
+                        }
+                        cond_stack.push(CondFrame { active: cond_ok, target: dtarget, line: line_no })
+                    } else if active {
+                        let cond_ok: bool = eval_cond_attrs(dtarget, is_ifndef, attrs)
+                        if cond_ok {
+                            // Single-line conditional: emit content and apply if it's an attribute entry.
+                            let single_vec: Vec<str> = [dcontent.clone()]
+                            if in_verbatim_ch == 0u8 {
+                                if parse_attr_entry(single_vec, 0u64) is .Some(ae) {
+                                    apply_attr_entry(ae, mut attrs, max_attr_depth, mut warnings)
+                                }
+                            }
+                            out.push(dcontent)
+                        }
+                    }
+                    idx += 1u64
+                    continue
+                }
+                if dname == "ifeval" {
+                    if cond_stack.len() >= max_depth {
+                        warnings.push(Diagnostic.new(.MaxDepthExceeded, line_no, "conditional nesting depth exceeded"))
+                        idx += 1u64
+                        continue
+                    }
+                    let cond_ok: bool = if active {
+                        eval_ifeval_expr(dcontent, attrs, max_attr_depth, line_no, mut warnings)
+                    } else {
+                        false
+                    }
+                    cond_stack.push(CondFrame { active: cond_ok, target: "ifeval", line: line_no })
+                    idx += 1u64
+                    continue
+                }
+                if dname == "include" && active {
+                    match opts.resolver {
+                        .Some(ref_res) => {
+                            let resolved_target: str = substitute_attributes(dtarget, attrs, max_attr_depth, mut warnings)
+                            if vec_contains_str(include_stack, resolved_target) {
+                                warnings.push(Diagnostic.new(.IncludeCycle, line_no, "cyclic include::$resolved_target[]"))
+                                idx += 1u64
+                                continue
+                            }
+                            if include_depth >= MAX_INCLUDE_DEPTH {
+                                warnings.push(Diagnostic.new(.MaxDepthExceeded, line_no, "include nesting depth exceeded"))
+                                idx += 1u64
+                                continue
+                            }
+                            match ref_res.get(resolved_target) {
+                                .Some(inc_src) => {
+                                    let norm: str = normalize_newlines(inc_src)
+                                    let raw_inc: Vec<str> = split_lines(norm)
+                                    let inc_lines: Vec<str> = filter_include_lines(move raw_inc, dcontent)
+                                    include_stack.push(resolved_target)
+                                    preprocess_lines_inner(
+                                        inc_lines,
+                                        opts,
+                                        mut attrs,
+                                        mut out,
+                                        mut warnings,
+                                        mut include_stack,
+                                        include_depth + 1u64,
+                                    )
+                                    let _ = pop_opt(mut include_stack)
+                                }
+                                .None => {
+                                    if !dcontent.contains("optional") {
+                                        warnings.push(Diagnostic.new(.IncludeNotFound, line_no, "unresolved include target '$resolved_target'"))
+                                    }
+                                }
+                            }
+                            idx += 1u64
+                            continue
+                        }
+                        .None => {
+                            if !dcontent.contains("optional") {
+                                warnings.push(Diagnostic.new(.IncludeNotFound, line_no, "include::$dtarget[] ignored (no MemoryResolver configured)"))
+                            }
+                            idx += 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        if !active {
+            idx += 1u64
+            continue
+        }
+
+        // Track verbatim blocks (`----`, `....`, `++++`) so attribute-like lines inside code don't mutate attrs.
+        if in_verbatim_ch == 0u8 {
+            if is_fence_delim(line, 45u8) {
+                in_verbatim_ch = 45u8
+                in_verbatim_len = trim_end_ascii(line).len()
+            } else if is_fence_delim(line, 46u8) {
+                in_verbatim_ch = 46u8
+                in_verbatim_len = trim_end_ascii(line).len()
+            } else if is_fence_delim(line, 43u8) {
+                in_verbatim_ch = 43u8
+                in_verbatim_len = trim_end_ascii(line).len()
+            }
+        } else if is_fence_delim(line, in_verbatim_ch) && trim_end_ascii(line).len() == in_verbatim_len {
+            in_verbatim_ch = 0u8
+            in_verbatim_len = 0u64
+        }
+
+        // Track attribute definitions outside verbatim blocks so subsequent conditionals see them.
+        if in_verbatim_ch == 0u8 {
+            if parse_attr_entry(lines, idx) is .Some(ae) {
+                let next_i: u64 = ae.next_idx
+                apply_attr_entry(ae, mut attrs, max_attr_depth, mut warnings)
+                for k in idx..next_i {
+                    out.push(lines[k].clone())
+                }
+                idx = next_i
+                continue
+            }
+        }
+
+        out.push(line.clone())
+        idx += 1u64
+    }
+
+    for frame in cond_stack {
+        warnings.push(Diagnostic.new(
+            .UnterminatedConditional,
+            frame.line,
+            "unterminated conditional directive (${frame.target})",
+        ))
+    }
+}
+
+/// Runs the AsciiDoc conditional preprocessor (and optional pure in-memory `include::` expansion).
+pub fn preprocess(src: str, opts: ParseOptions) -> PreprocessResult {
+    let norm: str = normalize_newlines(src)
+    let raw_lines: Vec<str> = split_lines(norm)
+    let attrs: AttrTable = AttrTable.new()
+    for p in opts.initial_attributes {
+        attrs.set(p.name, p.value)
+    }
+    let out: Vec<str> = []
+    let warnings: Vec<Diagnostic> = []
+    let include_stack: Vec<str> = []
+    preprocess_lines_inner(raw_lines, opts, mut attrs, mut out, mut warnings, mut include_stack, 0u64)
+    PreprocessResult { lines: out, warnings }
+}
+
+/// Parses an AsciiDoc author line (`First Middle Last <email>; Second Author <b@c>`).
+priv fn parse_author_line(line: str) -> Vec<Author> {
+    let authors: Vec<Author> = []
+    let chunks: Vec<str> = line.split(";")
+    for raw_chunk in chunks {
+        let chunk: str = trim_ascii(raw_chunk)
+        if chunk.is_empty() {
+            continue
+        }
+        let email: Option<str> = .None
+        let name_part: str = chunk.clone()
+        // Check trailing `<email>`
+        if chunk.ends_with(">") {
+            let lt_pos: Option<u64> = .None
+            let k: u64 = chunk.len()
+            while k > 0u64 {
+                k -= 1u64
+                if chunk.byte(k) == 60u8 {
+                    lt_pos = .Some(k)
+                    break
+                }
+            }
+            if lt_pos is .Some(lt) {
+                let em: str = trim_ascii(safe_slice(chunk, lt + 1u64, chunk.len() - 1u64))
+                if !em.is_empty() {
+                    email = .Some(em)
+                    name_part = trim_ascii(safe_slice(chunk, 0u64, lt))
+                }
+            }
+        }
+        let words: Vec<str> = []
+        let n: u64 = name_part.len()
+        let i: u64 = 0u64
+        while i < n {
+            while i < n && is_ascii_ws(name_part.byte(i)) {
+                i += 1u64
+            }
+            let ws: u64 = i
+            while i < n && !is_ascii_ws(name_part.byte(i)) {
+                i += 1u64
+            }
+            if i > ws {
+                words.push(safe_slice(name_part, ws, i).replace("_", " "))
+            }
+        }
+        if words.is_empty() {
+            continue
+        }
+        let first: str = words[0u64].clone()
+        let middle: str = ""
+        let last: str = ""
+        if words.len() == 2u64 {
+            last = words[1u64].clone()
+        } else if words.len() >= 3u64 {
+            middle = words[1u64].clone()
+            let last_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for wi in 2u64..words.len() {
+                if wi > 2u64 {
+                    last_buf.push_byte(32u8)
+                }
+                last_buf.push_str(words[wi])
+            }
+            last = bytes_to_str(move last_buf)
+        }
+        let full_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let init_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        full_buf.push_str(first)
+        if !first.is_empty() {
+            init_buf.push_byte(first.byte(0u64))
+        }
+        if !middle.is_empty() {
+            full_buf.push_byte(32u8)
+            full_buf.push_str(middle)
+            init_buf.push_byte(middle.byte(0u64))
+        }
+        if !last.is_empty() {
+            full_buf.push_byte(32u8)
+            full_buf.push_str(last)
+            init_buf.push_byte(last.byte(0u64))
+        }
+        authors.push(Author {
+            first,
+            middle,
+            last,
+            full_name: bytes_to_str(move full_buf),
+            initials: bytes_to_str(move init_buf),
+            email,
+        })
+    }
+    authors
+}
+
+/// Parses an AsciiDoc revision line (`v1.0, 2026-12-30: Initial release`).
+priv fn parse_revision_line(line: str) -> Option<Revision> {
+    let trimmed: str = trim_ascii(line)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let remark: Option<str> = .None
+    let left: str = trimmed.clone()
+    if find_byte_from(trimmed, 58u8, 0u64) is .Some(colon) {
+        left = trim_ascii(safe_slice(trimmed, 0u64, colon))
+        let rem: str = trim_ascii(safe_slice(trimmed, colon + 1u64, trimmed.len()))
+        if !rem.is_empty() {
+            remark = .Some(rem)
+        }
+    }
+    let revnumber: str = ""
+    let revdate: Option<str> = .None
+    if find_byte_from(left, 44u8, 0u64) is .Some(comma) {
+        revnumber = trim_ascii(safe_slice(left, 0u64, comma))
+        let d: str = trim_ascii(safe_slice(left, comma + 1u64, left.len()))
+        if !d.is_empty() {
+            revdate = .Some(d)
+        }
+    } else {
+        revnumber = left
+    }
+    // Strip leading `v` or `V` when followed by an ASCII digit (e.g. `v1.0` -> `1.0`).
+    if revnumber.len() >= 2u64
+        && (revnumber.byte(0u64) == 118u8 || revnumber.byte(0u64) == 86u8)
+        && is_ascii_digit(revnumber.byte(1u64))
+    {
+        revnumber = safe_slice(revnumber, 1u64, revnumber.len())
+    }
+    if revnumber.is_empty() && revdate.is_none() && remark.is_none() {
+        return .None
+    }
+    .Some(Revision { number: revnumber, date: revdate, remark })
+}
+
+/// Checks whether a line looks like a document header metadata line (not a comment/attr/block start).
+priv fn is_header_meta_candidate(line: str) -> bool {
+    let t: str = trim_ascii(line)
+    if t.is_empty() {
+        return false
+    }
+    let b0: u8 = t.byte(0u64)
+    if b0 == 58u8 || b0 == 91u8 || b0 == 46u8 || b0 == 61u8 || b0 == 42u8 || b0 == 45u8 || b0 == 124u8 {
+        return false
+    }
+    if t.starts_with("//") {
+        return false
+    }
+    true
+}
+
+/// Populates standard header-derived document attributes (`doctitle`, `author`, `revnumber`, etc.).
+priv fn register_header_attrs(header: DocumentHeader, mut attrs: AttrTable) {
+    attrs.set("doctitle", header.title)
+    if !header.authors.is_empty() {
+        let a0: Author = header.authors[0u64].clone()
+        attrs.set("author", a0.full_name)
+        attrs.set("firstname", a0.first)
+        if !a0.middle.is_empty() {
+            attrs.set("middlename", a0.middle)
+        }
+        if !a0.last.is_empty() {
+            attrs.set("lastname", a0.last)
+        }
+        attrs.set("authorinitials", a0.initials)
+        if a0.email is .Some(em) {
+            attrs.set("email", em)
+        }
+        let all_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0u64..header.authors.len() {
+            if i > 0u64 {
+                all_buf.push_str(", ")
+            }
+            all_buf.push_str(header.authors[i].full_name)
+            if i > 0u64 {
+                let num: str = u64_to_str(i + 1u64)
+                attrs.set("author_$num", header.authors[i].full_name)
+                if header.authors[i].email is .Some(em) {
+                    attrs.set("email_$num", em)
+                }
+            }
+        }
+        attrs.set("authors", bytes_to_str(move all_buf))
+    }
+    if header.revision is .Some(rev) {
+        if !rev.number.is_empty() {
+            attrs.set("revnumber", rev.number)
+        }
+        if rev.date is .Some(d) {
+            attrs.set("revdate", d)
+        }
+        if rev.remark is .Some(r) {
+            attrs.set("revremark", r)
+        }
+    }
+}

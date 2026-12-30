@@ -1,0 +1,961 @@
+/// Semantic HTML5 exporter (Asciidoctor-style) with strict escaping, URL sanitization,
+/// Table of Contents generation, footnotes, callouts, and safe passthrough control.
+namespace asciidoc
+
+/// Appends HTML-escaped text (`&`, `<`, `>`, `"`) to `out`.
+priv fn push_html_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Returns `url` if safe (or sanitization disabled), else `""` for dangerous schemes.
+priv fn sanitize_html_url(url: str, opts: HtmlOptions) -> str {
+    if opts.sanitize_urls && is_dangerous_url(url) {
+        return ""
+    }
+    url.clone()
+}
+
+/// Writes optional ` id="..."` attribute.
+priv fn push_html_id_attr(mut out: std.bytes.Bytes, id_opt: Option<str>) {
+    if id_opt is .Some(id) {
+        if !id.is_empty() {
+            out.push_str(" id=\"")
+            push_html_escaped(mut out, id)
+            out.push_byte(34u8)
+        }
+    }
+}
+
+/// Writes a ` class="..."` attribute combining a base class and optional extra roles.
+priv fn push_html_class_attr(mut out: std.bytes.Bytes, base: str, roles: Vec<str>) {
+    if base.is_empty() && roles.is_empty() {
+        return
+    }
+    out.push_str(" class=\"")
+    let wrote: bool = false
+    if !base.is_empty() {
+        push_html_escaped(mut out, base)
+        wrote = true
+    }
+    for r in roles {
+        if !r.is_empty() {
+            if wrote {
+                out.push_byte(32u8)
+            }
+            push_html_escaped(mut out, r)
+            wrote = true
+        }
+    }
+    out.push_byte(34u8)
+}
+
+/// Writes `<div class="title">...</div>` when `meta.title_inlines` is non-empty.
+priv fn push_block_title_html(mut out: std.bytes.Bytes, meta: BlockMeta, opts: HtmlOptions) {
+    if !meta.title_inlines.is_empty() {
+        out.push_str("<div class=\"title\">")
+        render_inlines_html(mut out, meta.title_inlines, opts, 0u64)
+        out.push_str("</div>\n")
+    }
+}
+
+/// Renders a list of [[Inline]] nodes into HTML5.
+priv fn render_inlines_html(mut out: std.bytes.Bytes, inlines: Vec<Inline>, opts: HtmlOptions, depth: u64) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    for inl in inlines {
+        match inl {
+            .Text(s) => push_html_escaped(mut out, s),
+            .HardBreak => out.push_str("<br>\n"),
+            .SoftBreak => out.push_byte(10u8),
+            .Passthrough { raw, escape_html } => {
+                if !escape_html && opts.allow_passthrough {
+                    out.push_str(raw)
+                } else {
+                    push_html_escaped(mut out, raw)
+                }
+            }
+            .Formatted { kind, id, roles, children } => {
+                let tag: str = match kind {
+                    .Strong => "strong",
+                    .Emphasis => "em",
+                    .Monospace => "code",
+                    .Mark => "mark",
+                    .Superscript => "sup",
+                    .Subscript => "sub",
+                    .Span => "span",
+                }
+                out.push_byte(60u8)
+                out.push_str(tag)
+                push_html_id_attr(mut out, id)
+                push_html_class_attr(mut out, "", roles)
+                out.push_byte(62u8)
+                render_inlines_html(mut out, children, opts, depth + 1u64)
+                out.push_str("</")
+                out.push_str(tag)
+                out.push_byte(62u8)
+            }
+            .Link { target, label, is_mailto: _, new_window, roles } => {
+                let safe_url: str = sanitize_html_url(target, opts)
+                out.push_str("<a href=\"")
+                push_html_escaped(mut out, safe_url)
+                out.push_byte(34u8)
+                push_html_class_attr(mut out, "", roles)
+                if new_window {
+                    out.push_str(" target=\"_blank\" rel=\"noopener\"")
+                }
+                out.push_byte(62u8)
+                render_inlines_html(mut out, label, opts, depth + 1u64)
+                out.push_str("</a>")
+            }
+            .InlineImage { target, alt, width, height, roles } => {
+                let safe_src: str = sanitize_html_url(target, opts)
+                out.push_str("<span")
+                push_html_class_attr(mut out, "image", roles)
+                out.push_str("><img src=\"")
+                push_html_escaped(mut out, safe_src)
+                out.push_str("\" alt=\"")
+                push_html_escaped(mut out, alt)
+                out.push_byte(34u8)
+                if width is .Some(w) {
+                    out.push_str(" width=\"")
+                    push_html_escaped(mut out, w)
+                    out.push_byte(34u8)
+                }
+                if height is .Some(h) {
+                    out.push_str(" height=\"")
+                    push_html_escaped(mut out, h)
+                    out.push_byte(34u8)
+                }
+                out.push_str("></span>")
+            }
+            .Xref { target, label, resolved_label } => {
+                let href_raw: str = if target.starts_with("#") {
+                    target.clone()
+                } else {
+                    "#$target"
+                }
+                let safe_href: str = sanitize_html_url(href_raw, opts)
+                out.push_str("<a href=\"")
+                push_html_escaped(mut out, safe_href)
+                out.push_str("\">")
+                match label {
+                    .Some(ls) => render_inlines_html(mut out, ls, opts, depth + 1u64),
+                    .None => {
+                        match resolved_label {
+                            .Some(rl) => push_html_escaped(mut out, rl),
+                            .None => {
+                                out.push_byte(91u8)
+                                push_html_escaped(mut out, target)
+                                out.push_byte(93u8)
+                            }
+                        }
+                    }
+                }
+                out.push_str("</a>")
+            }
+            .Anchor { id, reftext: _ } => {
+                out.push_str("<a id=\"")
+                push_html_escaped(mut out, id)
+                out.push_str("\"></a>")
+            }
+            .FootnoteRef { number, id: _, is_backref } => {
+                let n_s: str = u64_to_str(number)
+                out.push_str("<sup class=\"footnote\">[<a")
+                if !is_backref {
+                    out.push_str(" id=\"_footnoteref_")
+                    out.push_str(n_s)
+                    out.push_byte(34u8)
+                }
+                out.push_str(" class=\"footnote\" href=\"#_footnotedef_")
+                out.push_str(n_s)
+                out.push_str("\">")
+                out.push_str(n_s)
+                out.push_str("</a>]</sup>")
+            }
+            .Kbd { keys } => {
+                if keys.len() <= 1u64 {
+                    out.push_str("<kbd>")
+                    if !keys.is_empty() {
+                        push_html_escaped(mut out, keys[0u64])
+                    }
+                    out.push_str("</kbd>")
+                } else {
+                    out.push_str("<span class=\"keyseq\">")
+                    for ki in 0u64..keys.len() {
+                        if ki > 0u64 {
+                            out.push_byte(43u8)
+                        }
+                        out.push_str("<kbd>")
+                        push_html_escaped(mut out, keys[ki])
+                        out.push_str("</kbd>")
+                    }
+                    out.push_str("</span>")
+                }
+            }
+            .Button { label } => {
+                out.push_str("<b class=\"button\">")
+                push_html_escaped(mut out, label)
+                out.push_str("</b>")
+            }
+            .Menu { root, items } => {
+                if items.is_empty() {
+                    out.push_str("<b class=\"menuref\">")
+                    push_html_escaped(mut out, root)
+                    out.push_str("</b>")
+                } else {
+                    out.push_str("<span class=\"menuseq\"><b class=\"menu\">")
+                    push_html_escaped(mut out, root)
+                    out.push_str("</b>")
+                    for ii in 0u64..items.len() {
+                        out.push_str("&#160;<b class=\"caret\">&#8250;</b> ")
+                        let cls: str = if ii + 1u64 == items.len() { "menuitem" } else { "submenu" }
+                        out.push_str("<b class=\"")
+                        out.push_str(cls)
+                        out.push_str("\">")
+                        push_html_escaped(mut out, items[ii])
+                        out.push_str("</b>")
+                    }
+                    out.push_str("</span>")
+                }
+            }
+            .CalloutRef { number } => {
+                out.push_str("<b class=\"conum\">(")
+                out.push_u64(number)
+                out.push_str(")</b>")
+            }
+        }
+    }
+}
+
+/// Renders a single table row into HTML5 `<tr>...</tr>`.
+priv fn render_table_row_html(
+    mut out: std.bytes.Bytes,
+    row: TableRow,
+    is_head: bool,
+    doc: Document,
+    opts: HtmlOptions,
+    depth: u64,
+) {
+    out.push_str("<tr>\n")
+    for cell in row.cells {
+        let is_th: bool = is_head || cell.style == .Header
+        let tag: str = if is_th { "th" } else { "td" }
+        out.push_byte(60u8)
+        out.push_str(tag)
+        out.push_str(" class=\"tableblock halign-")
+        out.push_str(cell.halign.as_str())
+        out.push_str(" valign-")
+        out.push_str(cell.valign.as_str())
+        out.push_byte(34u8)
+        if cell.colspan > 1u64 {
+            out.push_str(" colspan=\"")
+            out.push_u64(cell.colspan)
+            out.push_byte(34u8)
+        }
+        if cell.rowspan > 1u64 {
+            out.push_str(" rowspan=\"")
+            out.push_u64(cell.rowspan)
+            out.push_byte(34u8)
+        }
+        out.push_byte(62u8)
+
+        match cell.style {
+            .AsciiDoc => {
+                out.push_str("<div class=\"content\">")
+                render_blocks_html(mut out, cell.blocks, doc, opts, depth + 1u64)
+                out.push_str("</div>")
+            }
+            .Literal => {
+                out.push_str("<div class=\"literal\"><pre>")
+                push_html_escaped(mut out, cell.raw)
+                out.push_str("</pre></div>")
+            }
+            .Monospace => {
+                out.push_str("<p class=\"tableblock\"><code>")
+                render_inlines_html(mut out, cell.inlines, opts, 0u64)
+                out.push_str("</code></p>")
+            }
+            .Strong => {
+                out.push_str("<p class=\"tableblock\"><strong>")
+                render_inlines_html(mut out, cell.inlines, opts, 0u64)
+                out.push_str("</strong></p>")
+            }
+            .Emphasis => {
+                out.push_str("<p class=\"tableblock\"><em>")
+                render_inlines_html(mut out, cell.inlines, opts, 0u64)
+                out.push_str("</em></p>")
+            }
+            .Header | .Default => {
+                if is_head {
+                    render_inlines_html(mut out, cell.inlines, opts, 0u64)
+                } else {
+                    out.push_str("<p class=\"tableblock\">")
+                    render_inlines_html(mut out, cell.inlines, opts, 0u64)
+                    out.push_str("</p>")
+                }
+            }
+        }
+        out.push_str("</")
+        out.push_str(tag)
+        out.push_str(">\n")
+    }
+    out.push_str("</tr>\n")
+}
+
+/// Renders a [[Block]] AST node to HTML5.
+priv fn render_block_html(mut out: std.bytes.Bytes, blk: Block, doc: Document, opts: HtmlOptions, depth: u64) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    match blk {
+        .Section(sec) => {
+            let sect_cls: str = "sect${sec.level}"
+            out.push_str("<section")
+            push_html_class_attr(mut out, sect_cls, sec.meta.roles)
+            out.push_str(">\n")
+            let h_lvl: u64 = if sec.level + 1u64 > 6u64 { 6u64 } else { sec.level + 1u64 }
+            let h_s: str = u64_to_str(h_lvl)
+            out.push_str("<h")
+            out.push_str(h_s)
+            if !sec.id.is_empty() {
+                out.push_str(" id=\"")
+                push_html_escaped(mut out, sec.id)
+                out.push_byte(34u8)
+            }
+            out.push_byte(62u8)
+            render_inlines_html(mut out, sec.title_inlines, opts, 0u64)
+            out.push_str("</h")
+            out.push_str(h_s)
+            out.push_str(">\n")
+            if sec.level == 1u64 {
+                out.push_str("<div class=\"sectionbody\">\n")
+                render_blocks_html(mut out, sec.blocks, doc, opts, depth + 1u64)
+                out.push_str("</div>\n")
+            } else {
+                render_blocks_html(mut out, sec.blocks, doc, opts, depth + 1u64)
+            }
+            out.push_str("</section>\n")
+        }
+        .DiscreteHeading { level, id, meta, title: _, title_inlines } => {
+            let h_lvl: u64 = if level + 1u64 > 6u64 { 6u64 } else { level + 1u64 }
+            let h_s: str = u64_to_str(h_lvl)
+            out.push_str("<h")
+            out.push_str(h_s)
+            if !id.is_empty() {
+                out.push_str(" id=\"")
+                push_html_escaped(mut out, id)
+                out.push_byte(34u8)
+            }
+            push_html_class_attr(mut out, "discrete", meta.roles)
+            out.push_byte(62u8)
+            render_inlines_html(mut out, title_inlines, opts, 0u64)
+            out.push_str("</h")
+            out.push_str(h_s)
+            out.push_str(">\n")
+        }
+        .Paragraph { meta, inlines } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "paragraph", meta.roles)
+            out.push_str(">\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("<p>")
+            render_inlines_html(mut out, inlines, opts, 0u64)
+            out.push_str("</p>\n</div>\n")
+        }
+        .Listing { meta, language, raw: _, lines } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "listingblock", meta.roles)
+            out.push_str(">\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("<div class=\"content\">\n")
+            match language {
+                .Some(lang) => {
+                    out.push_str("<pre class=\"highlight\"><code class=\"language-")
+                    push_html_escaped(mut out, lang)
+                    out.push_str("\" data-lang=\"")
+                    push_html_escaped(mut out, lang)
+                    out.push_str("\">")
+                }
+                .None => {
+                    out.push_str("<pre><code>")
+                }
+            }
+            for li in 0u64..lines.len() {
+                if li > 0u64 {
+                    out.push_byte(10u8)
+                }
+                push_html_escaped(mut out, lines[li].text)
+                for cn in lines[li].callouts {
+                    out.push_str(" <b class=\"conum\">(")
+                    out.push_u64(cn)
+                    out.push_str(")</b>")
+                }
+            }
+            out.push_str("</code></pre>\n</div>\n</div>\n")
+        }
+        .Literal { meta, raw } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "literalblock", meta.roles)
+            out.push_str(">\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("<div class=\"content\">\n<pre>")
+            push_html_escaped(mut out, raw)
+            out.push_str("</pre>\n</div>\n</div>\n")
+        }
+        .Example { meta, collapsible, open, blocks } => {
+            if collapsible {
+                out.push_str("<details")
+                push_html_id_attr(mut out, meta.id)
+                push_html_class_attr(mut out, "", meta.roles)
+                if open {
+                    out.push_str(" open")
+                }
+                out.push_str(">\n<summary class=\"title\">")
+                if !meta.title_inlines.is_empty() {
+                    render_inlines_html(mut out, meta.title_inlines, opts, 0u64)
+                } else {
+                    out.push_str("Details")
+                }
+                out.push_str("</summary>\n<div class=\"content\">\n")
+                render_blocks_html(mut out, blocks, doc, opts, depth + 1u64)
+                out.push_str("</div>\n</details>\n")
+            } else {
+                out.push_str("<div")
+                push_html_id_attr(mut out, meta.id)
+                push_html_class_attr(mut out, "exampleblock", meta.roles)
+                out.push_str(">\n")
+                push_block_title_html(mut out, meta, opts)
+                out.push_str("<div class=\"content\">\n")
+                render_blocks_html(mut out, blocks, doc, opts, depth + 1u64)
+                out.push_str("</div>\n</div>\n")
+            }
+        }
+        .Sidebar { meta, blocks } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "sidebarblock", meta.roles)
+            out.push_str(">\n<div class=\"content\">\n")
+            push_block_title_html(mut out, meta, opts)
+            render_blocks_html(mut out, blocks, doc, opts, depth + 1u64)
+            out.push_str("</div>\n</div>\n")
+        }
+        .Quote { meta, attribution, citetitle, blocks } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "quoteblock", meta.roles)
+            out.push_str(">\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("<blockquote>\n")
+            render_blocks_html(mut out, blocks, doc, opts, depth + 1u64)
+            out.push_str("</blockquote>\n")
+            if attribution.is_some() || citetitle.is_some() {
+                out.push_str("<div class=\"attribution\">\n")
+                if attribution is .Some(a) {
+                    out.push_str("&#8212; ")
+                    push_html_escaped(mut out, a)
+                }
+                if citetitle is .Some(c) {
+                    if attribution.is_some() {
+                        out.push_str("<br>\n")
+                    }
+                    out.push_str("<cite>")
+                    push_html_escaped(mut out, c)
+                    out.push_str("</cite>")
+                }
+                out.push_str("\n</div>\n")
+            }
+            out.push_str("</div>\n")
+        }
+        .Verse { meta, attribution, citetitle, inlines } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "verseblock", meta.roles)
+            out.push_str(">\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("<pre class=\"content\">")
+            render_inlines_html(mut out, inlines, opts, 0u64)
+            out.push_str("</pre>\n")
+            if attribution.is_some() || citetitle.is_some() {
+                out.push_str("<div class=\"attribution\">\n")
+                if attribution is .Some(a) {
+                    out.push_str("&#8212; ")
+                    push_html_escaped(mut out, a)
+                }
+                if citetitle is .Some(c) {
+                    if attribution.is_some() {
+                        out.push_str("<br>\n")
+                    }
+                    out.push_str("<cite>")
+                    push_html_escaped(mut out, c)
+                    out.push_str("</cite>")
+                }
+                out.push_str("\n</div>\n")
+            }
+            out.push_str("</div>\n")
+        }
+        .Open { meta, blocks } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "openblock", meta.roles)
+            out.push_str(">\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("<div class=\"content\">\n")
+            render_blocks_html(mut out, blocks, doc, opts, depth + 1u64)
+            out.push_str("</div>\n</div>\n")
+        }
+        .Passthrough { meta: _, raw } => {
+            if opts.allow_passthrough {
+                out.push_str(raw)
+                out.push_byte(10u8)
+            } else {
+                out.push_str("<div class=\"passthrough\">\n")
+                push_html_escaped(mut out, raw)
+                out.push_str("\n</div>\n")
+            }
+        }
+        .Admonition { kind, meta, blocks } => {
+            let cls: str = kind.class_name()
+            let cap_attr: str = "$cls-caption"
+            let label: str = resolve_attr_value(doc.attributes, cap_attr) ?? kind.label()
+            let base_cls: str = "admonitionblock $cls"
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, base_cls, meta.roles)
+            out.push_str(">\n<table>\n<tr>\n<td class=\"icon\">\n<div class=\"title\">")
+            push_html_escaped(mut out, label)
+            out.push_str("</div>\n</td>\n<td class=\"content\">\n")
+            push_block_title_html(mut out, meta, opts)
+            render_blocks_html(mut out, blocks, doc, opts, depth + 1u64)
+            out.push_str("</td>\n</tr>\n</table>\n</div>\n")
+        }
+        .List { kind, meta, items } => {
+            match kind {
+                .Unordered => {
+                    let is_checklist: bool = for it in items {
+                        if it.check != .None {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    let wrap_cls: str = if is_checklist { "ulist checklist" } else { "ulist" }
+                    out.push_str("<div")
+                    push_html_id_attr(mut out, meta.id)
+                    push_html_class_attr(mut out, wrap_cls, meta.roles)
+                    out.push_str(">\n")
+                    push_block_title_html(mut out, meta, opts)
+                    if is_checklist {
+                        out.push_str("<ul class=\"checklist\">\n")
+                    } else {
+                        out.push_str("<ul>\n")
+                    }
+                    for it in items {
+                        out.push_str("<li>\n<p>")
+                        match it.check {
+                            .Checked => out.push_str("<input type=\"checkbox\" disabled checked> "),
+                            .Unchecked => out.push_str("<input type=\"checkbox\" disabled> "),
+                            .None => {}
+                        }
+                        render_inlines_html(mut out, it.text, opts, 0u64)
+                        out.push_str("</p>\n")
+                        render_blocks_html(mut out, it.blocks, doc, opts, depth + 1u64)
+                        out.push_str("</li>\n")
+                    }
+                    out.push_str("</ul>\n</div>\n")
+                }
+                .Ordered { style, start } => {
+                    let s_cls: str = style.class_name()
+                    let wrap_cls: str = "olist $s_cls"
+                    out.push_str("<div")
+                    push_html_id_attr(mut out, meta.id)
+                    push_html_class_attr(mut out, wrap_cls, meta.roles)
+                    out.push_str(">\n")
+                    push_block_title_html(mut out, meta, opts)
+                    out.push_str("<ol class=\"")
+                    out.push_str(s_cls)
+                    out.push_byte(34u8)
+                    if start != 1u64 {
+                        out.push_str(" start=\"")
+                        out.push_u64(start)
+                        out.push_byte(34u8)
+                    }
+                    out.push_str(">\n")
+                    for it in items {
+                        out.push_str("<li>\n<p>")
+                        render_inlines_html(mut out, it.text, opts, 0u64)
+                        out.push_str("</p>\n")
+                        render_blocks_html(mut out, it.blocks, doc, opts, depth + 1u64)
+                        out.push_str("</li>\n")
+                    }
+                    out.push_str("</ol>\n</div>\n")
+                }
+            }
+        }
+        .DescriptionList { meta, items } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "dlist", meta.roles)
+            out.push_str(">\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("<dl>\n")
+            for it in items {
+                for term in it.terms {
+                    out.push_str("<dt class=\"hdlist1\">")
+                    render_inlines_html(mut out, term, opts, 0u64)
+                    out.push_str("</dt>\n")
+                }
+                out.push_str("<dd>\n")
+                if !it.principal.is_empty() {
+                    out.push_str("<p>")
+                    render_inlines_html(mut out, it.principal, opts, 0u64)
+                    out.push_str("</p>\n")
+                }
+                render_blocks_html(mut out, it.blocks, doc, opts, depth + 1u64)
+                out.push_str("</dd>\n")
+            }
+            out.push_str("</dl>\n</div>\n")
+        }
+        .CalloutList { meta, items } => {
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "colist arabic", meta.roles)
+            out.push_str(">\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("<ol>\n")
+            for it in items {
+                out.push_str("<li>\n<p>")
+                render_inlines_html(mut out, it.text, opts, 0u64)
+                out.push_str("</p>\n")
+                render_blocks_html(mut out, it.blocks, doc, opts, depth + 1u64)
+                out.push_str("</li>\n")
+            }
+            out.push_str("</ol>\n</div>\n")
+        }
+        .Table(tbl) => {
+            out.push_str("<table")
+            push_html_id_attr(mut out, tbl.meta.id)
+            push_html_class_attr(mut out, "tableblock frame-all grid-all stretch", tbl.meta.roles)
+            out.push_str(">\n")
+            if !tbl.meta.title_inlines.is_empty() {
+                out.push_str("<caption class=\"title\">")
+                render_inlines_html(mut out, tbl.meta.title_inlines, opts, 0u64)
+                out.push_str("</caption>\n")
+            }
+            if !tbl.columns.is_empty() {
+                let total_w: u64 = 0u64
+                for col in tbl.columns {
+                    total_w += col.width
+                }
+                out.push_str("<colgroup>\n")
+                for col in tbl.columns {
+                    if col.is_auto || total_w == 0u64 {
+                        out.push_str("<col>\n")
+                    } else if col.is_percent {
+                        out.push_str("<col style=\"width: ")
+                        out.push_u64(col.width)
+                        out.push_str("%;\">\n")
+                    } else {
+                        let pct: u64 = (col.width * 100u64) / total_w
+                        out.push_str("<col style=\"width: ")
+                        out.push_u64(pct)
+                        out.push_str("%;\">\n")
+                    }
+                }
+                out.push_str("</colgroup>\n")
+            }
+            if !tbl.head.is_empty() {
+                out.push_str("<thead>\n")
+                for r in tbl.head {
+                    render_table_row_html(mut out, r, true, doc, opts, depth)
+                }
+                out.push_str("</thead>\n")
+            }
+            if !tbl.body.is_empty() {
+                out.push_str("<tbody>\n")
+                for r in tbl.body {
+                    render_table_row_html(mut out, r, false, doc, opts, depth)
+                }
+                out.push_str("</tbody>\n")
+            }
+            if !tbl.foot.is_empty() {
+                out.push_str("<tfoot>\n")
+                for r in tbl.foot {
+                    render_table_row_html(mut out, r, false, doc, opts, depth)
+                }
+                out.push_str("</tfoot>\n")
+            }
+            out.push_str("</table>\n")
+        }
+        .BlockImage { meta, target, alt, width, height, link } => {
+            let safe_src: str = sanitize_html_url(target, opts)
+            out.push_str("<div")
+            push_html_id_attr(mut out, meta.id)
+            push_html_class_attr(mut out, "imageblock", meta.roles)
+            out.push_str(">\n<div class=\"content\">\n")
+            if link is .Some(lurl) {
+                let safe_l: str = sanitize_html_url(lurl, opts)
+                out.push_str("<a class=\"image\" href=\"")
+                push_html_escaped(mut out, safe_l)
+                out.push_str("\">")
+            }
+            out.push_str("<img src=\"")
+            push_html_escaped(mut out, safe_src)
+            out.push_str("\" alt=\"")
+            push_html_escaped(mut out, alt)
+            out.push_byte(34u8)
+            if width is .Some(w) {
+                out.push_str(" width=\"")
+                push_html_escaped(mut out, w)
+                out.push_byte(34u8)
+            }
+            if height is .Some(h) {
+                out.push_str(" height=\"")
+                push_html_escaped(mut out, h)
+                out.push_byte(34u8)
+            }
+            out.push_str(">")
+            if link.is_some() {
+                out.push_str("</a>")
+            }
+            out.push_str("\n</div>\n")
+            push_block_title_html(mut out, meta, opts)
+            out.push_str("</div>\n")
+        }
+        .BlockMacro { meta, name, target, attr_text: _ } => {
+            if name == "toc" {
+                render_toc_html(mut out, doc, opts)
+            } else {
+                out.push_str("<div")
+                push_html_id_attr(mut out, meta.id)
+                let base_cls: str = "blockmacro $name"
+                push_html_class_attr(mut out, base_cls, meta.roles)
+                out.push_str(" data-target=\"")
+                push_html_escaped(mut out, target)
+                out.push_str("\"></div>\n")
+            }
+        }
+        .ThematicBreak { meta: _ } => {
+            out.push_str("<hr>\n")
+        }
+        .PageBreak { meta: _ } => {
+            out.push_str("<div style=\"page-break-after: always;\"></div>\n")
+        }
+    }
+}
+
+/// Renders a list of blocks to HTML5.
+priv fn render_blocks_html(mut out: std.bytes.Bytes, blocks: Vec<Block>, doc: Document, opts: HtmlOptions, depth: u64) {
+    for blk in blocks {
+        render_block_html(mut out, blk, doc, opts, depth)
+    }
+}
+
+/// Renders the Table of Contents (`<div id="toc" class="toc">...</div>`) respecting `:toclevels:`.
+priv fn render_toc_html(mut out: std.bytes.Bytes, doc: Document, opts: HtmlOptions) {
+    if doc.toc.is_empty() {
+        return
+    }
+    let max_lvl: u64 = match resolve_attr_value(doc.attributes, "toclevels") {
+        .Some(s) => parse_u64_ascii(s) ?? 2u64,
+        .None => 2u64,
+    }
+    let filtered: Vec<TocEntry> = []
+    for entry in doc.toc {
+        if entry.level >= 1u64 && entry.level <= max_lvl {
+            filtered.push(entry.clone())
+        }
+    }
+    if filtered.is_empty() {
+        return
+    }
+    let toc_title: str = resolve_attr_value(doc.attributes, "toc-title") ?? "Table of Contents"
+    out.push_str("<div id=\"toc\" class=\"toc\">\n<div id=\"toctitle\">")
+    push_html_escaped(mut out, toc_title)
+    out.push_str("</div>\n")
+    render_toc_entries_html(mut out, filtered, opts)
+    out.push_str("</div>\n")
+}
+
+/// Emits properly nested `<ul class="sectlevelN"><li>...</li></ul>` for flat TOC entries.
+priv fn render_toc_entries_html(mut out: std.bytes.Bytes, entries: Vec<TocEntry>, opts: HtmlOptions) {
+    let cur_level: u64 = 0u64
+    let open_lis: Vec<bool> = []
+    for entry in entries {
+        let lvl: u64 = entry.level
+        if cur_level == 0u64 {
+            out.push_str("<ul class=\"sectlevel")
+            out.push_u64(lvl)
+            out.push_str("\">\n")
+            cur_level = lvl
+            open_lis.push(false)
+        } else if lvl > cur_level {
+            while cur_level < lvl {
+                cur_level += 1u64
+                out.push_str("\n<ul class=\"sectlevel")
+                out.push_u64(cur_level)
+                out.push_str("\">\n")
+                open_lis.push(false)
+            }
+        } else if lvl < cur_level {
+            while cur_level > lvl {
+                if !open_lis.is_empty() && open_lis[open_lis.len() - 1u64] {
+                    out.push_str("</li>\n")
+                }
+                let _ = try { open_lis.pop()? } catch { NotFound { .. } => false }
+                out.push_str("</ul>\n")
+                cur_level -= 1u64
+            }
+            if !open_lis.is_empty() && open_lis[open_lis.len() - 1u64] {
+                out.push_str("</li>\n")
+                open_lis[open_lis.len() - 1u64] = false
+            }
+        } else {
+            if !open_lis.is_empty() && open_lis[open_lis.len() - 1u64] {
+                out.push_str("</li>\n")
+                open_lis[open_lis.len() - 1u64] = false
+            }
+        }
+        out.push_str("<li><a href=\"#")
+        push_html_escaped(mut out, entry.id)
+        out.push_str("\">")
+        render_inlines_html(mut out, entry.title_inlines, opts, 0u64)
+        out.push_str("</a>")
+        if !open_lis.is_empty() {
+            open_lis[open_lis.len() - 1u64] = true
+        }
+    }
+    while !open_lis.is_empty() {
+        let had_li: bool = try { open_lis.pop()? } catch { NotFound { .. } => false }
+        if had_li {
+            out.push_str("</li>\n")
+        }
+        out.push_str("</ul>\n")
+    }
+}
+
+/// Renders the document header (`<h1>`, authors, revision) into HTML5.
+priv fn render_header_html(mut out: std.bytes.Bytes, header: DocumentHeader, opts: HtmlOptions) {
+    out.push_str("<div id=\"header\">\n<h1>")
+    render_inlines_html(mut out, header.title_inlines, opts, 0u64)
+    out.push_str("</h1>\n")
+    if !header.authors.is_empty() || header.revision.is_some() {
+        out.push_str("<div class=\"details\">\n")
+        for ai in 0u64..header.authors.len() {
+            let a: Author = header.authors[ai]
+            let idx_sfx: str = if ai == 0u64 { "" } else { u64_to_str(ai + 1u64) }
+            out.push_str("<span id=\"author")
+            out.push_str(idx_sfx)
+            out.push_str("\" class=\"author\">")
+            push_html_escaped(mut out, a.full_name)
+            out.push_str("</span><br>\n")
+            if a.email is .Some(em) {
+                let safe_m: str = sanitize_html_url("mailto:$em", opts)
+                out.push_str("<span id=\"email")
+                out.push_str(idx_sfx)
+                out.push_str("\" class=\"email\"><a href=\"")
+                push_html_escaped(mut out, safe_m)
+                out.push_str("\">")
+                push_html_escaped(mut out, em)
+                out.push_str("</a></span><br>\n")
+            }
+        }
+        if header.revision is .Some(rev) {
+            if !rev.number.is_empty() {
+                out.push_str("<span id=\"revnumber\">version ")
+                push_html_escaped(mut out, rev.number)
+                if rev.date.is_some() {
+                    out.push_byte(44u8)
+                }
+                out.push_str("</span>\n")
+            }
+            if rev.date is .Some(d) {
+                out.push_str("<span id=\"revdate\">")
+                push_html_escaped(mut out, d)
+                out.push_str("</span>\n")
+            }
+            if rev.remark is .Some(r) {
+                out.push_str("<br><span id=\"revremark\">")
+                push_html_escaped(mut out, r)
+                out.push_str("</span>\n")
+            }
+        }
+        out.push_str("</div>\n")
+    }
+    out.push_str("</div>\n")
+}
+
+/// Renders the footnotes footer (`<div id="footnotes">...</div>`) when footnotes exist.
+priv fn render_footnotes_html(mut out: std.bytes.Bytes, doc: Document, opts: HtmlOptions) {
+    if doc.footnotes.is_empty() {
+        return
+    }
+    out.push_str("<div id=\"footnotes\">\n<hr>\n")
+    for fn_def in doc.footnotes {
+        let n_s: str = u64_to_str(fn_def.number)
+        out.push_str("<div class=\"footnote\" id=\"_footnotedef_")
+        out.push_str(n_s)
+        out.push_str("\">\n<a href=\"#_footnoteref_")
+        out.push_str(n_s)
+        out.push_str("\">")
+        out.push_str(n_s)
+        out.push_str("</a>. ")
+        render_inlines_html(mut out, fn_def.inlines, opts, 0u64)
+        out.push_str("\n</div>\n")
+    }
+    out.push_str("</div>\n")
+}
+
+/// Converts a parsed [[Document]] to semantic HTML5 using `opts`.
+pub fn document_to_html(doc: Document, opts: HtmlOptions) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    if opts.standalone {
+        out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<title>")
+        if doc.header is .Some(h) {
+            push_html_escaped(mut out, h.title)
+        } else {
+            out.push_str("Untitled")
+        }
+        out.push_str("</title>\n</head>\n<body class=\"article\">\n")
+    }
+
+    if opts.show_header {
+        if doc.header is .Some(h) {
+            render_header_html(mut out, h, opts)
+        }
+    }
+
+    let emit_toc: bool = match opts.toc {
+        .Always => true,
+        .Never => false,
+        .Auto => doc.has_attr("toc"),
+    }
+    if emit_toc {
+        render_toc_html(mut out, doc, opts)
+    }
+
+    render_blocks_html(mut out, doc.blocks, doc, opts, 0u64)
+    render_footnotes_html(mut out, doc, opts)
+
+    if opts.standalone {
+        out.push_str("</body>\n</html>\n")
+    }
+    bytes_to_str(move out)
+}

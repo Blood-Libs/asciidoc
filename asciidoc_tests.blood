@@ -1,0 +1,1003 @@
+/// Comprehensive test suite for the pure-Blood Eclipse AsciiDoc parser and exporters.
+namespace asciidoc
+
+/// Joins lines with `\n` for readable multi-line AsciiDoc test fixtures.
+priv fn doc_lines(lines: Vec<str>) -> str {
+    std.text.join(lines, "\n")
+}
+
+/// Helper verifying balanced XML tags and absence of illegal control bytes in DocBook 5 output.
+priv fn is_well_formed_xml_subset(xml: str) -> bool {
+    let stack: Vec<str> = []
+    let n: u64 = xml.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = xml.byte(i)
+        if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+        if b != 60u8 {
+            i += 1u64
+            continue
+        }
+        // Processing instruction `<?...?>`
+        if i + 1u64 < n && xml.byte(i + 1u64) == 63u8 {
+            let close_pi: Option<u64> = find_str_from(xml, "?>", i + 2u64)
+            let .Some(ep) = close_pi else { return false }
+            i = ep + 2u64
+            continue
+        }
+        // Comment `<!--...-->`
+        if starts_with_at(xml, i, "<!--") {
+            let close_cm: Option<u64> = find_str_from(xml, "-->", i + 4u64)
+            let .Some(ec) = close_cm else { return false }
+            i = ec + 3u64
+            continue
+        }
+        // Closing tag `</name>`
+        if i + 1u64 < n && xml.byte(i + 1u64) == 47u8 {
+            let gt_opt: Option<u64> = find_byte_from(xml, 62u8, i + 2u64)
+            let .Some(gt) = gt_opt else { return false }
+            let name: str = trim_ascii(safe_slice(xml, i + 2u64, gt))
+            let top_opt: Option<str> = pop_opt(mut stack)
+            let .Some(top) = top_opt else { return false }
+            if top != name {
+                return false
+            }
+            i = gt + 1u64
+            continue
+        }
+        // Opening or self-closing tag `<name ...>` / `<name .../>`
+        let gt_opt: Option<u64> = find_byte_from(xml, 62u8, i + 1u64)
+        let .Some(gt) = gt_opt else { return false }
+        let tag_body: str = safe_slice(xml, i + 1u64, gt)
+        let self_closing: bool = tag_body.ends_with("/")
+        let name_end: u64 = 0u64
+        while name_end < tag_body.len() {
+            let c: u8 = tag_body.byte(name_end)
+            if is_ascii_ws(c) || c == 47u8 {
+                break
+            }
+            name_end += 1u64
+        }
+        let name: str = safe_slice(tag_body, 0u64, name_end)
+        if name.is_empty() {
+            return false
+        }
+        if !self_closing {
+            stack.push(move name)
+        }
+        i = gt + 1u64
+    }
+    stack.is_empty()
+}
+
+test "header: title, multiple authors, revision, and multi-line header attributes" {
+    let src: str = doc_lines([
+        "= Eclipse AsciiDoc Guide",
+        "Ada Lovelace <ada@example.org>; Grace_B. Hopper <grace@navy.mil>",
+        "v2.4, 2026-12-30: Initial release",
+        ":project: Blood AsciiDoc",
+        ":multi: line one \\",
+        "  line two",
+        ":!toc:",
+        "",
+        "Welcome to {project} by {author} (v{revnumber}, {revdate}) -- {multi}.",
+    ])
+
+    let doc: Document = parse(src)
+    let .Some(h) = doc.header else {
+        assert false
+        return
+    }
+    assert h.title == "Eclipse AsciiDoc Guide"
+    assert h.authors.len() == 2u64
+    assert h.authors[0u64].first == "Ada"
+    assert h.authors[0u64].last == "Lovelace"
+    assert h.authors[0u64].initials == "AL"
+    assert h.authors[0u64].email == .Some("ada@example.org")
+    assert h.authors[1u64].first == "Grace B."
+    assert h.authors[1u64].last == "Hopper"
+    assert h.authors[1u64].email == .Some("grace@navy.mil")
+
+    let .Some(rev) = h.revision else {
+        assert false
+        return
+    }
+    assert rev.number == "2.4"
+    assert rev.date == .Some("2026-12-30")
+    assert rev.remark == .Some("Initial release")
+
+    assert doc.get_attr("project") == .Some("Blood AsciiDoc")
+    assert doc.get_attr("multi") == .Some("line one line two")
+    assert !doc.has_attr("toc")
+    assert doc.get_attr("doctitle") == .Some("Eclipse AsciiDoc Guide")
+    assert doc.get_attr("author") == .Some("Ada Lovelace")
+
+    let html: str = doc.to_html()
+    assert html.contains("<h1>Eclipse AsciiDoc Guide</h1>")
+    assert html.contains("Ada Lovelace")
+    assert html.contains("Grace B. Hopper")
+    assert html.contains("version 2.4,")
+    assert html.contains("2026-12-30")
+    assert html.contains("Initial release")
+    assert html.contains("Welcome to Blood AsciiDoc by Ada Lovelace (v2.4, 2026-12-30) \u{2014} line one line two.")
+}
+
+test "attributes: all built-in character replacement attributes, unset, and escape" {
+    let src: str = doc_lines([
+        ":custom: Hello",
+        ":dropme: temp",
+        ":dropme!:",
+        "",
+        "A:{empty}B{sp}C{nbsp}D{zwsp}E{wj}F{apos}G{quot}H{lsquo}{rsquo}{ldquo}{rdquo}{deg}{plus}{brvbar}{vbar}{amp}{lt}{gt}{startsb}{endsb}{caret}{asterisk}{tilde}{backslash}{backtick}{two-colons}{two-semicolons}{cpp} \\{custom} {custom} {dropme}",
+    ])
+
+    let doc: Document = parse(src)
+    assert doc.get_attr("custom") == .Some("Hello")
+    assert !doc.has_attr("dropme")
+    let html: str = doc.to_html()
+    assert html.contains("A:B C\u{00A0}D\u{200B}E\u{2060}F'G&quot;H\u{2018}\u{2019}\u{201C}\u{201D}")
+    assert html.contains("\u{00B0}+\u{00A6}|&amp;&lt;&gt;[]^*~\\`::;;C++")
+    assert html.contains("{custom} Hello {dropme}")
+}
+
+test "attributes: cycle detection {a} -> {b} -> {a} and self-cycle {x} -> {x}" {
+    let src: str = doc_lines([
+        ":a: {b}",
+        ":b: {a}",
+        ":x: {x}",
+        "",
+        "Cycles: {a} and {x}.",
+    ])
+
+    let doc: Document = parse(src)
+    let has_cycle_warn: bool = for w in doc.warnings {
+        if w.kind == .AttributeCycle {
+            break true
+        }
+    } else {
+        false
+    }
+    assert has_cycle_warn
+    let html: str = doc.to_html()
+    assert html.contains("Cycles:")
+}
+
+test "attributes: mid-document dynamic redefinition and CRLF normalization" {
+    let src: str = ":ver: 1.0\r\n\r\nFirst {ver}.\r\n\r\n:ver: 2.0\r\n\r\nSecond {ver}."
+    let html: str = render_html(src)
+    assert html.contains("First 1.0.")
+    assert html.contains("Second 2.0.")
+}
+
+test "conditionals: ifdef, ifndef, OR (,), AND (+), single-line, ifeval, nesting, and escape" {
+    let src: str = doc_lines([
+        ":env: prod",
+        ":level: 3",
+        ":feat-a:",
+        ":feat-b:",
+        "",
+        "ifdef::feat-a[Single line A active.]",
+        "",
+        "ifdef::missing[Should not appear.]",
+        "",
+        "ifdef::feat-a+feat-b[]",
+        "Both A and B.",
+        "endif::[]",
+        "",
+        "ifdef::missing,feat-b[]",
+        "OR branch included.",
+        "endif::[]",
+        "",
+        "ifndef::missing,absent[]",
+        "Neither missing nor absent.",
+        "endif::[]",
+        "",
+        "ifndef::feat-a+missing[]",
+        "Not both set.",
+        "endif::[]",
+        "",
+        "ifeval::[\"{env}\" == \"prod\"]",
+        "ifeval::[{level} >= 3]",
+        "Nested prod level 3!",
+        "endif::[]",
+        "endif::[]",
+        "",
+        "ifeval::[{level} < 2]",
+        "Hidden eval branch.",
+        "endif::[]",
+        "",
+        "\\ifdef::escaped[literal directive]",
+    ])
+
+    let html: str = render_html(src)
+    assert html.contains("Single line A active.")
+    assert !html.contains("Should not appear.")
+    assert html.contains("Both A and B.")
+    assert html.contains("OR branch included.")
+    assert html.contains("Neither missing nor absent.")
+    assert html.contains("Not both set.")
+    assert html.contains("Nested prod level 3!")
+    assert !html.contains("Hidden eval branch.")
+    assert html.contains("ifdef::escaped[literal directive]")
+}
+
+test "conditionals: diagnostics on unterminated conditional and stray endif" {
+    let src: str = doc_lines([
+        "endif::[]",
+        "ifdef::empty[]",
+        "Still open",
+    ])
+    let doc: Document = parse(src)
+    let has_stray: bool = for w in doc.warnings {
+        if w.kind == .UnexpectedEndif { break true }
+    } else {
+        false
+    }
+    let has_unterm: bool = for w in doc.warnings {
+        if w.kind == .UnterminatedConditional { break true }
+    } else {
+        false
+    }
+    assert has_stray
+    assert has_unterm
+}
+
+test "in-memory MemoryResolver: include:: lines, tag filter, optional, and cycle detection" {
+    let res: MemoryResolver = MemoryResolver.new()
+    res.insert("intro.adoc", "Line 1\nLine 2\nLine 3\n")
+    res.insert("snippet.rs", "fn hidden() {}\n// tag::demo[]\nfn shown() {}\n// end::demo[]\n")
+    res.insert("cycle_a.adoc", "A\ninclude::cycle_b.adoc[]\n")
+    res.insert("cycle_b.adoc", "B\ninclude::cycle_a.adoc[]\n")
+    assert res.len() == 4u64
+    assert res.contains("intro.adoc")
+
+    let opts: ParseOptions = ParseOptions.default()
+    opts.resolver = .Some(res)
+
+    let src: str = doc_lines([
+        "include::intro.adoc[lines=2..3]",
+        "",
+        "[source,rust]",
+        "----",
+        "include::snippet.rs[tag=demo]",
+        "----",
+        "",
+        "include::missing.adoc[opts=optional]",
+        "",
+        "include::cycle_a.adoc[]",
+    ])
+
+    let doc: Document = parse_with_options(src, opts)
+    let html: str = doc.to_html()
+    assert !html.contains("Line 1")
+    assert html.contains("Line 2")
+    assert html.contains("Line 3")
+    assert html.contains("fn shown() {}")
+    assert !html.contains("fn hidden() {}")
+    let has_inc_cycle: bool = for w in doc.warnings {
+        if w.kind == .IncludeCycle {
+            break true
+        }
+    } else {
+        false
+    }
+    assert has_inc_cycle
+}
+
+test "sections: levels 1..5, auto-ID deduplication, explicit IDs/roles, discrete heading, and TOC" {
+    let src: str = doc_lines([
+        "= Manual",
+        ":toc:",
+        ":toclevels: 3",
+        ":toc-title: Contents",
+        "",
+        "== Getting Started",
+        "",
+        "=== Install",
+        "",
+        "==== Deep Step",
+        "",
+        "===== Level 4",
+        "",
+        "====== Level 5",
+        "",
+        "== Getting Started",
+        "",
+        "[[custom-anchor]]",
+        "== Custom Anchor Section",
+        "",
+        "[#short-id.hero.lead]",
+        "== Shorthand Section",
+        "",
+        "[discrete]",
+        "=== Discrete Heading",
+    ])
+
+    let doc: Document = parse(src)
+    assert doc.toc.len() == 8u64
+    assert doc.toc[0u64].id == "_getting_started"
+    assert doc.toc[5u64].id == "_getting_started_2"
+    assert doc.toc[6u64].id == "custom-anchor"
+    assert doc.toc[7u64].id == "short-id"
+
+    let html: str = doc.to_html()
+    assert html.contains("<div id=\"toc\" class=\"toc\">")
+    assert html.contains("<div id=\"toctitle\">Contents</div>")
+    assert html.contains("<section class=\"sect1\">")
+    assert html.contains("<h2 id=\"_getting_started\">Getting Started</h2>")
+    assert html.contains("<h3 id=\"_install\">Install</h3>")
+    assert html.contains("<h4 id=\"_deep_step\">Deep Step</h4>")
+    assert html.contains("<h5 id=\"_level_4\">Level 4</h5>")
+    assert html.contains("<h6 id=\"_level_5\">Level 5</h6>")
+    assert html.contains("<h2 id=\"_getting_started_2\">Getting Started</h2>")
+    assert html.contains("<h2 id=\"custom-anchor\">Custom Anchor Section</h2>")
+    assert html.contains("<section class=\"sect1 hero lead\">")
+    assert html.contains("<h2 id=\"short-id\">Shorthand Section</h2>")
+    assert html.contains("<h3 id=\"_discrete_heading\" class=\"discrete\">Discrete Heading</h3>")
+}
+
+test "delimited blocks: source with callouts, literal, example collapsible, sidebar, quote, verse, open, passthrough, comment" {
+    let src: str = doc_lines([
+        "// single line comment ignored",
+        "////",
+        "comment block ignored",
+        "////",
+        "",
+        ".Rust Hello",
+        "[source,rust]",
+        "----",
+        "fn main() { // <1>",
+        "    println!(\"hi\"); // <2>",
+        "}",
+        "----",
+        "<1> Entry point.",
+        "<2> Prints greeting.",
+        "",
+        "....",
+        "literal *not bold* <raw>",
+        "....",
+        "",
+        ".More details",
+        "[%collapsible]",
+        "====",
+        "Hidden *details*.",
+        "====",
+        "",
+        ".Aside",
+        "****",
+        "Sidebar text.",
+        "****",
+        "",
+        "[quote, Ada Lovelace, Notes on the Analytical Engine]",
+        "____",
+        "The Analytical Engine weaves algebraic patterns.",
+        "____",
+        "",
+        "[verse, Poet, Anthology]",
+        "____",
+        "Roses are red",
+        "Violets are blue",
+        "____",
+        "",
+        "--",
+        "Open block paragraph.",
+        "--",
+        "",
+        "++++",
+        "<div class=\"raw-widget\">OK</div>",
+        "++++",
+    ])
+
+    let doc: Document = parse(src)
+    let html: str = doc.to_html()
+    assert !html.contains("single line comment ignored")
+    assert !html.contains("comment block ignored")
+    assert html.contains("<div class=\"title\">Rust Hello</div>")
+    assert html.contains("<code class=\"language-rust\" data-lang=\"rust\">")
+    assert html.contains("<b class=\"conum\">(1)</b>")
+    assert html.contains("<b class=\"conum\">(2)</b>")
+    assert html.contains("<div class=\"colist arabic\">")
+    assert html.contains("Entry point.")
+    assert html.contains("literal *not bold* &lt;raw&gt;")
+    assert html.contains("<details>")
+    assert html.contains("<summary class=\"title\">More details</summary>")
+    assert html.contains("<strong>details</strong>")
+    assert html.contains("<div class=\"sidebarblock\">")
+    assert html.contains("<div class=\"quoteblock\">")
+    assert html.contains("Ada Lovelace")
+    assert html.contains("<cite>Notes on the Analytical Engine</cite>")
+    assert html.contains("<div class=\"verseblock\">")
+    assert html.contains("<div class=\"openblock\">")
+    assert html.contains("<div class=\"raw-widget\">OK</div>")
+}
+
+test "admonitions: all 5 paragraph forms, custom captions, and compound delimited block form" {
+    let src: str = doc_lines([
+        ":tip-caption: Pro Tip",
+        "",
+        "NOTE: A simple note.",
+        "",
+        "TIP: A useful tip.",
+        "",
+        "IMPORTANT: Read carefully.",
+        "",
+        "WARNING: Danger ahead.",
+        "",
+        "CAUTION: Proceed slowly.",
+        "",
+        "[WARNING]",
+        "====",
+        "First warning paragraph.",
+        "",
+        "* Bullet inside warning",
+        "====",
+    ])
+
+    let html: str = render_html(src)
+    assert html.contains("class=\"admonitionblock note\"")
+    assert html.contains("class=\"admonitionblock tip\"")
+    assert html.contains("<div class=\"title\">Pro Tip</div>")
+    assert html.contains("class=\"admonitionblock important\"")
+    assert html.contains("class=\"admonitionblock warning\"")
+    assert html.contains("class=\"admonitionblock caution\"")
+    assert html.contains("First warning paragraph.")
+    assert html.contains("Bullet inside warning")
+}
+
+test "lists: nested unordered, ordered, checklists, description lists, callout auto-numbering, and + continuation" {
+    let src: str = doc_lines([
+        "* Parent item",
+        "** Child one",
+        "** Child two",
+        "* Second item",
+        "+",
+        "Attached paragraph via plus.",
+        "+",
+        "[source,sh]",
+        "----",
+        "echo ok",
+        "----",
+        "",
+        "* [x] Done task",
+        "* [*] Also done",
+        "* [ ] Todo task",
+        "",
+        "[start=3]",
+        ". Step three",
+        ".. Substep A",
+        ". Step four",
+        "",
+        "CPU:: Central Processing Unit",
+        "RAM::",
+        "Random Access Memory",
+        "+",
+        "Volatile storage.",
+        "",
+        "<.> First auto callout",
+        "<.> Second auto callout",
+    ])
+
+    let html: str = render_html(src)
+    assert html.contains("<ul>")
+    assert html.contains("Child one")
+    assert html.contains("Attached paragraph via plus.")
+    assert html.contains("echo ok")
+    assert html.contains("<ul class=\"checklist\">")
+    assert html.contains("<input type=\"checkbox\" disabled checked> Done task")
+    assert html.contains("<input type=\"checkbox\" disabled checked> Also done")
+    assert html.contains("<input type=\"checkbox\" disabled> Todo task")
+    assert html.contains("<ol class=\"arabic\" start=\"3\">")
+    assert html.contains("<dl>")
+    assert html.contains("<dt class=\"hdlist1\">CPU</dt>")
+    assert html.contains("Central Processing Unit")
+    assert html.contains("<dt class=\"hdlist1\">RAM</dt>")
+    assert html.contains("Volatile storage.")
+    assert html.contains("First auto callout")
+    assert html.contains("Second auto callout")
+}
+
+test "tables: cols, multiplier, alignments, header/footer, colspan, rowspan, and cell styles" {
+    let src: str = doc_lines([
+        ".Matrix",
+        "[cols=\"1<,2^,1>\",options=\"header,footer\"]",
+        "|===",
+        "| Name | Description | Value",
+        "",
+        "m|code 2+| Spanned across two",
+        ".2+| Tall cell s|bold h|Header cell",
+        "a|",
+        "* Nested list in cell",
+        "| Escaped \\| pipe",
+        "| Total | | 100",
+        "|===",
+        "",
+        "[cols=\"3*\"]",
+        "|===",
+        "| A | B | C",
+        "",
+        "| 1 | 2 | 3",
+        "|===",
+    ])
+
+    let doc: Document = parse(src)
+    let html: str = doc.to_html()
+    assert html.contains("<caption class=\"title\">Matrix</caption>")
+    assert html.contains("<thead>")
+    assert html.contains("<tbody>")
+    assert html.contains("<tfoot>")
+    assert html.contains("colspan=\"2\"")
+    assert html.contains("rowspan=\"2\"")
+    assert html.contains("halign-center")
+    assert html.contains("halign-right")
+    assert html.contains("<code>code</code>")
+    assert html.contains("<strong>bold</strong>")
+    assert html.contains("<th class=\"tableblock")
+    assert html.contains("<li>\n<p>Nested list in cell</p>")
+    assert html.contains("Escaped | pipe")
+    assert html.contains("style=\"width: 33%;\"")
+}
+
+test "inline: formatting, roles, passthrough, links, images, xrefs, footnotes, UI macros, replacements, hard break" {
+    let src: str = doc_lines([
+        "See <<target-sec>> and <<target-sec,Custom Ref>> and xref:target-sec[Xref Label].",
+        "",
+        "*bold* **un**bold _italic_ __un__it `mono` ``un``mo #mark# ##un##m x^2^ H~2~O [.red.big]#styled#.",
+        "",
+        "Pass: +*not bold* <tag>+ and +++<em>raw</em>+++ and pass:[<b>ok</b>] and pass:q[*quoted*].",
+        "",
+        "Links: https://example.com[Example^], https://en.wikipedia.org/wiki/AsciiDoc_(markup), link:guide.html[Guide], mailto:a@b.org[Email], image:icon.png[Logo,16,16].",
+        "",
+        "UI: kbd:[Ctrl+Shift+C], btn:[Save], menu:File[New > Project], callout <1>.",
+        "",
+        "Note herefootnote:[First footnote.] and namedfootnote:fn1[Shared note.] and againfootnote:fn1[].",
+        "",
+        "Typo: (C) (R) (TM) a--b ... -> <- => <=",
+        "Line one +",
+        "Line two",
+        "",
+        "[[target-sec]]",
+        "== Target Section",
+        "",
+        "'''",
+        "",
+        "<<<",
+        "",
+        "image::diagram.svg[Architecture,640,480]",
+    ])
+
+    let doc: Document = parse(src)
+    assert doc.footnotes.len() == 2u64
+    let html: str = doc.to_html()
+
+    // Forward xref auto-resolved to "Target Section"
+    assert html.contains("<a href=\"#target-sec\">Target Section</a>")
+    assert html.contains("<a href=\"#target-sec\">Custom Ref</a>")
+    assert html.contains("<a href=\"#target-sec\">Xref Label</a>")
+
+    // Formatting & roles
+    assert html.contains("<strong>bold</strong>")
+    assert html.contains("<strong>un</strong>bold")
+    assert html.contains("<em>italic</em>")
+    assert html.contains("<em>un</em>it")
+    assert html.contains("<code>mono</code>")
+    assert html.contains("<code>un</code>mo")
+    assert html.contains("<mark>mark</mark>")
+    assert html.contains("<mark>un</mark>m")
+    assert html.contains("x<sup>2</sup>")
+    assert html.contains("H<sub>2</sub>O")
+    assert html.contains("<span class=\"red big\">styled</span>")
+
+    // Passthrough
+    assert html.contains("*not bold* &lt;tag&gt;")
+    assert html.contains("<em>raw</em>")
+    assert html.contains("<b>ok</b>")
+    assert html.contains("<strong>quoted</strong>")
+
+    // Links & images
+    assert html.contains("<a href=\"https://example.com\" target=\"_blank\" rel=\"noopener\">Example</a>")
+    assert html.contains("<a href=\"https://en.wikipedia.org/wiki/AsciiDoc_(markup)\">https://en.wikipedia.org/wiki/AsciiDoc_(markup)</a>")
+    assert html.contains("<a href=\"guide.html\">Guide</a>")
+    assert html.contains("<a href=\"mailto:a@b.org\">Email</a>")
+    assert html.contains("<img src=\"icon.png\" alt=\"Logo\" width=\"16\" height=\"16\">")
+    assert html.contains("<img src=\"diagram.svg\" alt=\"Architecture\" width=\"640\" height=\"480\">")
+
+    // UI macros & callouts
+    assert html.contains("<span class=\"keyseq\"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd></span>")
+    assert html.contains("<b class=\"button\">Save</b>")
+    assert html.contains("<span class=\"menuseq\"><b class=\"menu\">File</b>&#160;<b class=\"caret\">&#8250;</b> <b class=\"submenu\">New</b>&#160;<b class=\"caret\">&#8250;</b> <b class=\"menuitem\">Project</b></span>")
+    assert html.contains("<b class=\"conum\">(1)</b>")
+
+    // Footnotes
+    assert html.contains("<div id=\"footnotes\">")
+    assert html.contains("id=\"_footnotedef_1\"")
+    assert html.contains("First footnote.")
+    assert html.contains("Shared note.")
+
+    // Typographic replacements & hard break
+    assert html.contains("\u{00A9}")
+    assert html.contains("\u{00AE}")
+    assert html.contains("\u{2122}")
+    assert html.contains("a\u{2014}b")
+    assert html.contains("\u{2026}")
+    assert html.contains("\u{2192}")
+    assert html.contains("\u{2190}")
+    assert html.contains("\u{21D2}")
+    assert html.contains("\u{21D0}")
+    assert html.contains("Line one<br>\nLine two")
+
+    // Breaks
+    assert html.contains("<hr>")
+    assert html.contains("page-break-after: always;")
+}
+
+test "security: XSS escaping and javascript: URL sanitization in HTML5" {
+    let src: str = doc_lines([
+        "Text <script>alert(1)</script> & \"quotes\"",
+        "",
+        "++++",
+        "<script>evil_block()</script>",
+        "++++",
+        "",
+        "Inline +++<script>evil_inline()</script>+++ and pass:[<script>evil_pass()</script>].",
+        "",
+        "link:javascript:alert(1)[Click] and link:  JaVaScRiPt:void(0)[Sneaky] and image:data:text/html,<script>[x].",
+    ])
+
+    let safe_html: str = render_html_safe(src)
+    assert !safe_html.contains("<script>")
+    assert !safe_html.contains("</script>")
+    assert !safe_html.contains("href=\"javascript:")
+    assert !safe_html.contains("href=\"JaVaScRiPt:")
+    assert !safe_html.contains("src=\"data:text/html")
+    assert safe_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert safe_html.contains("&amp; &quot;quotes&quot;")
+    assert safe_html.contains("&lt;script&gt;evil_block()&lt;/script&gt;")
+    assert safe_html.contains("&lt;script&gt;evil_inline()&lt;/script&gt;")
+    assert safe_html.contains("&lt;script&gt;evil_pass()&lt;/script&gt;")
+}
+
+test "exporters: DocBook 5 XML well-formedness and full feature coverage" {
+    let src: str = doc_lines([
+        "= Architecture Spec",
+        "Ada Lovelace <ada@example.org>",
+        "v1.0, 2026-12-30: Draft",
+        "",
+        "== Overview",
+        "",
+        "Uses *Blood* and `std.json` with a footnote:[Details here.] and kbd:[Ctrl+S].",
+        "",
+        "[source,rust]",
+        "----",
+        "let x = 1 < 2 && 3 > 0; // <1>",
+        "----",
+        "<1> Escaped operators.",
+        "",
+        "WARNING: Check <tags> & \"quotes\".",
+        "",
+        "|===",
+        "| Col 1 | Col 2",
+        "",
+        "| A | B",
+        "|===",
+    ])
+
+    let doc: Document = parse(src)
+    let xml: str = document_to_docbook(doc)
+    assert xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    assert xml.contains("<article xmlns=\"http://docbook.org/ns/docbook\"")
+    assert xml.contains("<title>Architecture Spec</title>")
+    assert xml.contains("<section xml:id=\"_overview\">")
+    assert xml.contains("<emphasis role=\"strong\">Blood</emphasis>")
+    assert xml.contains("<literal>std.json</literal>")
+    assert xml.contains("<programlisting language=\"rust\"")
+    assert xml.contains("let x = 1 &lt; 2 &amp;&amp; 3 &gt; 0;")
+    assert xml.contains("<warning>")
+    assert xml.contains("<informaltable")
+    assert xml.contains("<keycombo><keycap>Ctrl</keycap><keycap>S</keycap></keycombo>")
+    assert is_well_formed_xml_subset(xml)
+}
+
+test "exporters: JSON AST decodes strictly with std.json.decode and pretty prints" {
+    let src: str = doc_lines([
+        "= JSON Test",
+        "Jane Doe <jane@example.com>",
+        ":lang: Blood",
+        "",
+        "== Intro",
+        "",
+        "Hello *{lang}* footnote:[A note].",
+        "",
+        "|===",
+        "| K | V",
+        "",
+        "| a | 1",
+        "|===",
+    ])
+
+    let doc: Document = parse(src)
+    let j: str = document_to_json(doc)
+    let pretty: str = document_to_json_pretty(doc)?
+    assert pretty.contains("\n")
+
+    let val: std.json.Value = std.json.decode<std.json.Value>(j)?
+    let j_bytes: Vec<u8> = std.bytes.of_str(j)
+    let cur: std.json.Cursor = std.json.Cursor.new(j_bytes.view_of())
+    assert cur.field("type")?.as_str()? == "document"
+    assert cur.field("header")?.field("title")?.as_str()? == "JSON Test"
+    assert cur.field("attributes")?.field("lang")?.as_str()? == "Blood"
+    let _ = val
+}
+
+test "hardening: deep nesting hits max_depth guard cleanly without trap" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..80u64 {
+        let n_eq: u64 = 4u64 + i
+        for _ in 0u64..n_eq {
+            buf.push_byte(61u8)
+        }
+        buf.push_byte(10u8)
+    }
+    buf.push_str("Deep leaf\n")
+    let k: u64 = 80u64
+    while k > 0u64 {
+        k -= 1u64
+        let n_eq: u64 = 4u64 + k
+        for _ in 0u64..n_eq {
+            buf.push_byte(61u8)
+        }
+        buf.push_byte(10u8)
+    }
+    let src: str = bytes_to_str(move buf)
+    let doc: Document = parse(src)
+    let has_depth_warn: bool = for w in doc.warnings {
+        if w.kind == .MaxDepthExceeded {
+            break true
+        }
+    } else {
+        false
+    }
+    assert has_depth_warn
+    let _h: str = doc.to_html()
+    let _db: str = doc.to_docbook()
+    let _j: str = doc.to_json()
+}
+
+test "standalone HTML5 mode and empty document edge case" {
+    let empty_doc: Document = parse("")
+    assert empty_doc.header.is_none()
+    assert empty_doc.blocks.is_empty()
+    assert empty_doc.to_html() == ""
+    assert is_well_formed_xml_subset(empty_doc.to_docbook())
+
+    let doc: Document = parse("= Standalone\n\nBody text.")
+    let html: str = doc.to_html_with(HtmlOptions.standalone())
+    assert html.starts_with("<!DOCTYPE html>")
+    assert html.contains("<title>Standalone</title>")
+    assert html.contains("<body class=\"article\">")
+    assert html.contains("</html>")
+}
+
+test "inline edge cases: snake_case, math pluses, nested formatting, escapes, kbd, menu, inline anchor" {
+    let src: str = doc_lines([
+        "Keep snake_case_ident and a*b*c and 1 + 2 + 3 intact, but **un**bold and foo__bar__baz work.",
+        "",
+        "Nested *_bold italic_* and *bold `mono`* and https://example.com[*bold link*].",
+        "",
+        "Escapes: \\*not bold* \\_not italic_ \\`not mono` \\https://example.com \\(C) \\-> \\--.",
+        "",
+        "Keys: kbd:[F11], kbd:[+], kbd:[Ctrl+\\+], menu:View[], menu:File[Save > As > PDF].",
+        "",
+        "Jump to <<my-inline-anc>>. Later: [[my-inline-anc,Inline Target]]here.",
+    ])
+    let html: str = render_html(src)
+    assert html.contains("snake_case_ident")
+    assert html.contains("a*b*c")
+    assert html.contains("1 + 2 + 3")
+    assert html.contains("<strong>un</strong>bold")
+    assert html.contains("foo<em>bar</em>baz")
+    assert html.contains("<strong><em>bold italic</em></strong>")
+    assert html.contains("<strong>bold <code>mono</code></strong>")
+    assert html.contains("<a href=\"https://example.com\"><strong>bold link</strong></a>")
+    assert html.contains("*not bold*")
+    assert html.contains("_not italic_")
+    assert html.contains("`not mono`")
+    assert !html.contains("href=\"https://example.com\">https://example.com")
+    assert html.contains("(C)")
+    assert html.contains("-&gt;")
+    assert html.contains("<kbd>F11</kbd>")
+    assert html.contains("<kbd>+</kbd>")
+    assert html.contains("<span class=\"keyseq\"><kbd>Ctrl</kbd>+<kbd>+</kbd></span>")
+    assert html.contains("<b class=\"menuref\">View</b>")
+    assert html.contains("<b class=\"submenu\">As</b>")
+    assert html.contains("<b class=\"menuitem\">PDF</b>")
+    assert html.contains("<a href=\"#my-inline-anc\">Inline Target</a>")
+    assert html.contains("<a id=\"my-inline-anc\"></a>")
+}
+
+test "block edge cases: masquerading styles, stacked description terms, ordered styles, unterminated blocks, noheader table" {
+    let src: str = doc_lines([
+        "[source,python]",
+        "print('hello') # <1>",
+        "",
+        "[quote, Seneca, Letters]",
+        "Luck is what happens when preparation meets opportunity.",
+        "",
+        "[NOTE]",
+        "Masqueraded note paragraph.",
+        "",
+        "[loweralpha]",
+        ". Alpha one",
+        ". Alpha two",
+        "",
+        "Term A::",
+        "Term B::",
+        "Shared definition.",
+        "",
+        "[cols=\"<1,^2,>1\",options=\"noheader\"]",
+        "|===",
+        "| A | B | C",
+        "",
+        "3*| Repeat",
+        "|===",
+        "",
+        "----",
+        "unterminated code",
+    ])
+    let doc: Document = parse(src)
+    let has_unterm: bool = for w in doc.warnings {
+        if w.kind == .UnterminatedBlock { break true }
+    } else {
+        false
+    }
+    assert has_unterm
+
+    let html: str = doc.to_html()
+    assert html.contains("class=\"language-python\"")
+    assert html.contains("<b class=\"conum\">(1)</b>")
+    assert html.contains("Seneca")
+    assert html.contains("<cite>Letters</cite>")
+    assert html.contains("class=\"admonitionblock note\"")
+    assert html.contains("Masqueraded note paragraph.")
+    assert html.contains("<ol class=\"loweralpha\">")
+    assert html.contains("<dt class=\"hdlist1\">Term A</dt>")
+    assert html.contains("<dt class=\"hdlist1\">Term B</dt>")
+    assert html.contains("Shared definition.")
+    assert !html.contains("<thead>")
+    assert html.contains("unterminated code")
+}
+
+test "options: initial_attributes, TocMode.Always/Never, show_header false, DocBook without xml_declaration" {
+    let opts: ParseOptions = ParseOptions.default()
+    opts.initial_attributes = [AttrPair.new("env", "staging")]
+    let src: str = doc_lines([
+        "= Opts Doc",
+        "",
+        "== First",
+        "",
+        "Env is {env}.",
+    ])
+    let doc: Document = parse_with_options(src, opts)
+    assert doc.get_attr("env") == .Some("staging")
+
+    let h_always: str = doc.to_html_with(HtmlOptions {
+        standalone: false,
+        allow_passthrough: true,
+        sanitize_urls: true,
+        toc: .Always,
+        show_header: false,
+    })
+    assert !h_always.contains("<h1>Opts Doc</h1>")
+    assert h_always.contains("<div id=\"toc\" class=\"toc\">")
+    assert h_always.contains("Env is staging.")
+
+    let h_never: str = doc.to_html_with(HtmlOptions {
+        standalone: false,
+        allow_passthrough: true,
+        sanitize_urls: true,
+        toc: .Never,
+        show_header: true,
+    })
+    assert h_never.contains("<h1>Opts Doc</h1>")
+    assert !h_never.contains("<div id=\"toc\"")
+
+    let db_no_decl: str = document_to_docbook_with_options(doc, DocBookOptions {
+        xml_declaration: false,
+        allow_passthrough: false,
+    })
+    assert db_no_decl.starts_with("<article ")
+    assert is_well_formed_xml_subset(db_no_decl)
+}
+
+test "integration: complete real-world AsciiDoc document across HTML5, DocBook 5, and JSON" {
+    let src: str = doc_lines([
+        "= Blood AsciiDoc Reference",
+        "Ada Lovelace <ada@example.org>",
+        "v0.1.0, 2026-12-30: Initial pure-Blood release",
+        ":toc:",
+        ":toclevels: 2",
+        ":edition: pure",
+        ":api-ver: 2",
+        "",
+        "A *zero-capability* AsciiDoc engine for Blood ({cpp} interop not needed)footnote:[Pure `caps: []` implementation.].",
+        "",
+        "ifdef::edition[]",
+        "Edition: *{edition}*.",
+        "endif::[]",
+        "",
+        "ifeval::[{api-ver} >= 2]",
+        "API v2 active.",
+        "endif::[]",
+        "",
+        "[[quickstart]]",
+        "== Quick Start",
+        "",
+        "Press kbd:[Ctrl+R] or click btn:[Run] via menu:Build[Test > VM]. See <<table-sec>>.",
+        "",
+        ".Example Parser Call",
+        "[source,rust]",
+        "----",
+        "let doc = asciidoc.parse(src) // <1>",
+        "let html = doc.to_html() // <2>",
+        "----",
+        "<1> Parses full AST.",
+        "<2> Renders semantic HTML5.",
+        "",
+        "[WARNING]",
+        "====",
+        "Use `HtmlOptions.safe()` when rendering untrusted user documents.",
+        "====",
+        "",
+        "[[table-sec]]",
+        "== Feature Matrix",
+        "",
+        "[cols=\"<1,^2,>1\",options=\"header\"]",
+        "|===",
+        "| Feature | Coverage | Status",
+        "",
+        "| Parser 2+| Complete",
+        "| Exporters | HTML5, DocBook 5, JSON | *Ready*",
+        "|===",
+        "",
+        "=== Checklist",
+        "",
+        "* [x] Pure `caps: []`",
+        "* [x] Zero `unsafe`",
+        "* [ ] World domination",
+    ])
+
+    let doc: Document = parse(src)
+    assert doc.warnings.is_empty()
+    assert doc.toc.len() == 3u64
+    assert doc.footnotes.len() == 1u64
+
+    let html: str = doc.to_html()
+    assert html.contains("<div id=\"toc\" class=\"toc\">")
+    assert html.contains("<h1>Blood AsciiDoc Reference</h1>")
+    assert html.contains("C++ interop not needed")
+    assert html.contains("Edition: <strong>pure</strong>.")
+    assert html.contains("API v2 active.")
+    assert html.contains("<a href=\"#table-sec\">Feature Matrix</a>")
+    assert html.contains("<code class=\"language-rust\" data-lang=\"rust\">")
+    assert html.contains("<b class=\"conum\">(1)</b>")
+    assert html.contains("class=\"admonitionblock warning\"")
+    assert html.contains("colspan=\"2\"")
+    assert html.contains("<ul class=\"checklist\">")
+    assert html.contains("<div id=\"footnotes\">")
+
+    let xml: str = doc.to_docbook()
+    assert is_well_formed_xml_subset(xml)
+    assert xml.contains("<section xml:id=\"quickstart\">")
+    assert xml.contains("<section xml:id=\"table-sec\">")
+    assert xml.contains("<programlisting language=\"rust\"")
+    assert xml.contains("<warning>")
+    assert xml.contains("<informaltable")
+
+    let j: str = doc.to_json()
+    let _parsed: std.json.Value = std.json.decode<std.json.Value>(j)?
+    let jb: Vec<u8> = std.bytes.of_str(j)
+    let cur: std.json.Cursor = std.json.Cursor.new(jb.view_of())
+    assert cur.field("type")?.as_str()? == "document"
+    assert cur.field("header")?.field("title")?.as_str()? == "Blood AsciiDoc Reference"
+}

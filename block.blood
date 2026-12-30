@@ -1,0 +1,2544 @@
+/// AsciiDoc block parser: sections with auto-IDs and TOC, block metadata, all delimited
+/// blocks, admonitions, unordered/ordered/checklist/description/callout lists with `+`
+/// continuation, pipe tables (`cols`, alignment, spans, cell styles), block macros, and breaks.
+namespace asciidoc
+
+/// Mutable state for block-level parsing across an AsciiDoc document.
+priv struct BlockParser {
+    priv inline_st: InlineState,
+    priv used_ids: std.SecureMap<str, u64>,
+    priv id_titles: std.SecureMap<str, str>,
+    priv toc: Vec<TocEntry>,
+}
+
+/// Creates a fresh [[BlockParser]].
+priv fn new_block_parser(move attrs: AttrTable, opts: ParseOptions) -> BlockParser {
+    BlockParser {
+        inline_st: new_inline_state(move attrs, opts),
+        used_ids: new_secure_map(),
+        id_titles: new_secure_map(),
+        toc: [],
+    }
+}
+
+/// Registers an explicit or generated ID in `used_ids` and records its display title/reftext.
+priv fn BlockParser.register_id(mut p: BlockParser, id: str, title: str) {
+    if id.is_empty() {
+        return
+    }
+    if !p.used_ids.contains_str(id) {
+        p.used_ids.insert(id.clone(), 1u64)
+    }
+    if !title.is_empty() && !p.id_titles.contains_str(id) {
+        p.id_titles.insert(id.clone(), title.clone())
+    }
+}
+
+/// Auto-generates a deduplicated AsciiDoc section ID (e.g. `_section_title`, `_section_title_2`).
+priv fn BlockParser.generate_section_id(mut p: BlockParser, plain_title: str) -> str {
+    let prefix: str = match resolve_attr_value(p.inline_st.attrs, "idprefix") {
+        .Some(v) => v,
+        .None => "_",
+    }
+    let sep: str = match resolve_attr_value(p.inline_st.attrs, "idseparator") {
+        .Some(v) => v,
+        .None => "_",
+    }
+    let slug: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain_title.len() + prefix.len())
+    let prev_sep: bool = true
+    let n: u64 = plain_title.len()
+    for i in 0u64..n {
+        let b: u8 = plain_title.byte(i)
+        if is_ascii_alnum(b) {
+            slug.push_byte(to_ascii_lower_byte(b))
+            prev_sep = false
+        } else if b >= 128u8 {
+            // Preserve UTF-8 non-ASCII characters (accented letters, etc.)
+            slug.push_byte(b)
+            prev_sep = false
+        } else if !prev_sep && !sep.is_empty() {
+            slug.push_str(sep)
+            prev_sep = true
+        }
+    }
+    let base_raw: str = bytes_to_str(move slug)
+    let base_trimmed: str = if !sep.is_empty() && base_raw.ends_with(sep) {
+        safe_slice(base_raw, 0u64, base_raw.len() - sep.len())
+    } else {
+        base_raw
+    }
+    let candidate_base: str = if base_trimmed.is_empty() {
+        "${prefix}section"
+    } else {
+        "$prefix$base_trimmed"
+    }
+    if !p.used_ids.contains_str(candidate_base) {
+        p.used_ids.insert(candidate_base.clone(), 1u64)
+        return candidate_base
+    }
+    let count: u64 = match p.used_ids.get_cloned_str(candidate_base) {
+        .Some(c) => c + 1u64,
+        .None => 2u64,
+    }
+    loop {
+        let num_s: str = u64_to_str(count)
+        let suffixed: str = if sep.is_empty() {
+            "${candidate_base}_${num_s}"
+        } else {
+            "${candidate_base}${sep}${num_s}"
+        }
+        if !p.used_ids.contains_str(suffixed) {
+            p.used_ids.insert(candidate_base.clone(), count)
+            p.used_ids.insert(suffixed.clone(), 1u64)
+            return suffixed
+        }
+        count += 1u64
+    }
+}
+
+/// Checks if `line` is a single-line comment `//...` (excluding `////` comment block delimiter).
+priv fn is_line_comment(line: str) -> bool {
+    if !line.starts_with("//") {
+        return false
+    }
+    !is_fence_delim(line, 47u8)
+}
+
+/// Checks if `line` is a thematic break (`'''`, optionally with trailing whitespace).
+priv fn is_thematic_break(line: str) -> bool {
+    trim_end_ascii(line) == "'''"
+}
+
+/// Checks if `line` is a page break (`<<<`, optionally with trailing whitespace).
+priv fn is_page_break(line: str) -> bool {
+    trim_end_ascii(line) == "<<<"
+}
+
+/// Parsed ATX section heading match (`level: 0..=5`, `title_raw`).
+priv struct HeadingMatch {
+    priv level: u64,
+    priv title_raw: str,
+}
+
+/// Detects an AsciiDoc section heading (`=`..`======` followed by space/tab).
+priv fn match_heading(line: str) -> Option<HeadingMatch> {
+    let n: u64 = line.len()
+    if n < 3u64 || line.byte(0u64) != 61u8 {
+        return .None
+    }
+    let eqs: u64 = 0u64
+    while eqs < n && line.byte(eqs) == 61u8 {
+        eqs += 1u64
+    }
+    if eqs == 0u64 || eqs > 6u64 || eqs >= n {
+        return .None
+    }
+    if !is_ascii_hspace(line.byte(eqs)) {
+        return .None
+    }
+    let rest: str = trim_ascii(safe_slice(line, eqs + 1u64, n))
+    if rest.is_empty() {
+        return .None
+    }
+    // Strip optional symmetrical trailing ` ===` markers.
+    let end_i: u64 = rest.len()
+    if end_i > eqs + 1u64 {
+        let all_eq: bool = for k in 0u64..eqs {
+            if rest.byte(end_i - 1u64 - k) != 61u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_eq && is_ascii_hspace(rest.byte(end_i - 1u64 - eqs)) {
+            rest = trim_end_ascii(safe_slice(rest, 0u64, end_i - eqs))
+        }
+    }
+    .Some(HeadingMatch { level: eqs - 1u64, title_raw: rest })
+}
+
+/// Matches a block anchor line `[[id]]` or `[[id,reftext]]`.
+priv fn match_block_anchor(line: str) -> Option<(str, Option<str>)> {
+    let t: str = trim_ascii(line)
+    if t.len() < 5u64 || !t.starts_with("[[") || !t.ends_with("]]") {
+        return .None
+    }
+    let body: str = trim_ascii(safe_slice(t, 2u64, t.len() - 2u64))
+    if body.is_empty() {
+        return .None
+    }
+    let b0: u8 = body.byte(0u64)
+    if !is_ascii_alpha(b0) && b0 != 95u8 {
+        return .None
+    }
+    if find_byte_from(body, 44u8, 0u64) is .Some(comma) {
+        let id: str = trim_ascii(safe_slice(body, 0u64, comma))
+        let rt: str = trim_ascii(safe_slice(body, comma + 1u64, body.len()))
+        if id.is_empty() || id.contains(" ") {
+            return .None
+        }
+        let rt_opt: Option<str> = if rt.is_empty() { .None } else { .Some(rt) }
+        return .Some((move id, move rt_opt))
+    }
+    if body.contains(" ") {
+        return .None
+    }
+    .Some((move body, .None))
+}
+
+/// Matches a block title line `.My Title` (must not be `. Item` ordered list or `..` / `....`).
+priv fn match_block_title(line: str) -> Option<str> {
+    if line.len() < 2u64 || line.byte(0u64) != 46u8 {
+        return .None
+    }
+    let b1: u8 = line.byte(1u64)
+    if is_ascii_ws(b1) || b1 == 46u8 {
+        return .None
+    }
+    .Some(trim_ascii(safe_slice(line, 1u64, line.len())))
+}
+
+/// Matches a block attribute list line `[...]` (excluding `[[...]]`).
+priv fn match_block_attrlist(line: str) -> Option<str> {
+    let t: str = trim_ascii(line)
+    if t.len() < 2u64 || t.byte(0u64) != 91u8 || t.byte(t.len() - 1u64) != 93u8 {
+        return .None
+    }
+    if t.starts_with("[[") {
+        return .None
+    }
+    // Reject checklist-like `[ ] foo` or `[x] foo` (already doesn't end with `]`).
+    .Some(safe_slice(t, 1u64, t.len() - 1u64))
+}
+
+/// Applies parsed shorthand `[style#id.role1.role2%opt1%opt2]` onto `meta`.
+priv fn parse_block_shorthand(tok: str, mut meta: BlockMeta) {
+    let n: u64 = tok.len()
+    let i: u64 = 0u64
+    // Optional style prefix before first `#`, `.`, or `%`.
+    while i < n {
+        let b: u8 = tok.byte(i)
+        if b == 35u8 || b == 46u8 || b == 37u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i > 0u64 {
+        let style_s: str = trim_ascii(safe_slice(tok, 0u64, i))
+        if !style_s.is_empty() {
+            meta.style = .Some(style_s.clone())
+            meta.positional.push(move style_s)
+        }
+    }
+    while i < n {
+        let sigil: u8 = tok.byte(i)
+        i += 1u64
+        let start: u64 = i
+        while i < n {
+            let b: u8 = tok.byte(i)
+            if b == 35u8 || b == 46u8 || b == 37u8 {
+                break
+            }
+            i += 1u64
+        }
+        let val: str = trim_ascii(safe_slice(tok, start, i))
+        if val.is_empty() {
+            continue
+        }
+        if sigil == 35u8 {
+            meta.id = .Some(move val)
+        } else if sigil == 46u8 {
+            meta.roles.push(move val)
+        } else if sigil == 37u8 {
+            meta.options.push(move val)
+        }
+    }
+}
+
+/// Parses a block attribute list body (inside `[...]`) and merges it into `meta`.
+priv fn apply_block_attrlist(body: str, mut meta: BlockMeta, attrs: AttrTable, max_attr_depth: u64, mut warnings: Vec<Diagnostic>) {
+    let expanded: str = substitute_attributes(body, attrs, max_attr_depth, mut warnings)
+    let parts: Vec<str> = split_macro_attrs(expanded)
+    let seen_named: bool = false
+    for idx in 0u64..parts.len() {
+        let p: str = parts[idx]
+        if p.is_empty() {
+            if !seen_named {
+                meta.positional.push("")
+            }
+            continue
+        }
+        // Check for named `key=val` (only if `=` precedes quotes and LHS is valid identifier).
+        let eq_pos: Option<u64> = .None
+        for k in 0u64..p.len() {
+            let c: u8 = p.byte(k)
+            if c == 34u8 || c == 39u8 {
+                break
+            }
+            if c == 61u8 {
+                eq_pos = .Some(k)
+                break
+            }
+        }
+        if eq_pos is .Some(eq) {
+            let raw_k: str = trim_ascii(safe_slice(p, 0u64, eq))
+            if is_valid_attr_name(raw_k) {
+                seen_named = true
+                let k_low: str = to_ascii_lower(raw_k)
+                let v: str = unquote_attr_val(safe_slice(p, eq + 1u64, p.len()))
+                if k_low == "id" && !v.is_empty() {
+                    meta.id = .Some(v.clone())
+                } else if k_low == "reftext" && !v.is_empty() {
+                    meta.reftext = .Some(v.clone())
+                } else if k_low == "role" {
+                    for r in v.split(" ") {
+                        let rt: str = trim_ascii(r)
+                        if !rt.is_empty() {
+                            meta.roles.push(move rt)
+                        }
+                    }
+                } else if k_low == "options" || k_low == "opts" {
+                    for o in v.split(",") {
+                        let ot: str = trim_ascii(o)
+                        if !ot.is_empty() {
+                            meta.options.push(move ot)
+                        }
+                    }
+                }
+                meta.named.push(AttrPair { name: k_low, value: v })
+                continue
+            }
+        }
+        if idx == 0u64 && !seen_named {
+            let unq: str = unquote_attr_val(p)
+            if unq.contains("#") || unq.contains(".") || unq.contains("%") {
+                parse_block_shorthand(unq, mut meta)
+            } else {
+                meta.style = .Some(unq.clone())
+                meta.positional.push(move unq)
+            }
+        } else {
+            meta.positional.push(unquote_attr_val(p))
+        }
+    }
+}
+
+/// Converts a block style name (case-insensitive) to an [[AdmonitionKind]] if applicable.
+priv fn style_to_admonition(style: Option<str>) -> Option<AdmonitionKind> {
+    match style {
+        .None => .None,
+        .Some(s) => {
+            match to_ascii_lower(trim_ascii(s)) {
+                "note" => .Some(.Note),
+                "tip" => .Some(.Tip),
+                "important" => .Some(.Important),
+                "warning" => .Some(.Warning),
+                "caution" => .Some(.Caution),
+                _ => .None,
+            }
+        }
+    }
+}
+
+/// Detects an admonition paragraph prefix (`NOTE: `, `TIP: `, `IMPORTANT: `, `WARNING: `, `CAUTION: `).
+priv struct AdmonPrefix {
+    priv kind: AdmonitionKind,
+    priv rest: str,
+}
+
+priv fn match_admonition_prefix(line: str) -> Option<AdmonPrefix> {
+    if line.starts_with("NOTE: ") {
+        return .Some(AdmonPrefix { kind: .Note, rest: safe_slice(line, 6u64, line.len()) })
+    }
+    if line.starts_with("TIP: ") {
+        return .Some(AdmonPrefix { kind: .Tip, rest: safe_slice(line, 5u64, line.len()) })
+    }
+    if line.starts_with("IMPORTANT: ") {
+        return .Some(AdmonPrefix { kind: .Important, rest: safe_slice(line, 11u64, line.len()) })
+    }
+    if line.starts_with("WARNING: ") {
+        return .Some(AdmonPrefix { kind: .Warning, rest: safe_slice(line, 9u64, line.len()) })
+    }
+    if line.starts_with("CAUTION: ") {
+        return .Some(AdmonPrefix { kind: .Caution, rest: safe_slice(line, 9u64, line.len()) })
+    }
+    .None
+}
+
+/// Kind of AsciiDoc delimited block opener.
+@derive(Copy, Eq, Show)
+priv enum DelimKind {
+    Listing,     // ----
+    Literal,     // ....
+    Example,     // ====
+    Sidebar,     // ****
+    Quote,       // ____
+    Open,        // --
+    Passthrough, // ++++
+    Comment,     // ////
+}
+
+/// Matched block delimiter line (`kind` and exact trimmed length for closing match).
+@derive(Copy)
+priv struct DelimMatch {
+    priv kind: DelimKind,
+    priv len: u64,
+}
+
+/// Matches any AsciiDoc block delimiter line.
+priv fn match_delimiter(line: str) -> Option<DelimMatch> {
+    let t: str = trim_end_ascii(line)
+    let n: u64 = t.len()
+    if n == 2u64 && t == "--" {
+        return .Some(DelimMatch { kind: .Open, len: 2u64 })
+    }
+    if n < 4u64 {
+        return .None
+    }
+    let ch: u8 = t.byte(0u64)
+    for i in 1u64..n {
+        if t.byte(i) != ch {
+            return .None
+        }
+    }
+    match ch {
+        45u8 => .Some(DelimMatch { kind: .Listing, len: n }),
+        46u8 => .Some(DelimMatch { kind: .Literal, len: n }),
+        61u8 => .Some(DelimMatch { kind: .Example, len: n }),
+        42u8 => .Some(DelimMatch { kind: .Sidebar, len: n }),
+        95u8 => .Some(DelimMatch { kind: .Quote, len: n }),
+        43u8 => .Some(DelimMatch { kind: .Passthrough, len: n }),
+        47u8 => .Some(DelimMatch { kind: .Comment, len: n }),
+        _ => .None,
+    }
+}
+
+/// Checks if `line` is a pipe table delimiter `|===` (`|` followed by 3+ `=`).
+priv fn is_table_delim(line: str) -> bool {
+    let t: str = trim_end_ascii(line)
+    if t.len() < 4u64 || t.byte(0u64) != 124u8 {
+        return false
+    }
+    for i in 1u64..t.len() {
+        if t.byte(i) != 61u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Matched block macro (`name::target[attrs]`).
+priv struct BlockMacroMatch {
+    priv name: str,
+    priv target: str,
+    priv attrs: str,
+}
+
+/// Matches an AsciiDoc block macro `name::target[attrs]` on a single line.
+priv fn match_block_macro(line: str) -> Option<BlockMacroMatch> {
+    let t: str = trim_end_ascii(line)
+    if !t.ends_with("]") {
+        return .None
+    }
+    let sep_opt: Option<u64> = find_str_from(t, "::", 0u64)
+    let .Some(sep) = sep_opt else { return .None }
+    if sep == 0u64 {
+        return .None
+    }
+    let name: str = safe_slice(t, 0u64, sep)
+    if !is_valid_attr_name(name) {
+        return .None
+    }
+    // Preprocessor directives escaped with `\` are literal paragraph text, not block macros.
+    let low_name: str = to_ascii_lower(name)
+    if low_name == "ifdef" || low_name == "ifndef" || low_name == "ifeval" || low_name == "endif" || low_name == "include" {
+        return .None
+    }
+    let open_opt: Option<u64> = find_byte_from(t, 91u8, sep + 2u64)
+    let .Some(open_b) = open_opt else { return .None }
+    let target: str = safe_slice(t, sep + 2u64, open_b)
+    // Reject spaces in target so description lists like `foo:: [bar]` aren't misread as block macros.
+    if target.contains(" ") || target.contains("\t") {
+        return .None
+    }
+    let attrs: str = unescape_bracket_text(safe_slice(t, open_b + 1u64, t.len() - 1u64))
+    .Some(BlockMacroMatch { name: move name, target: move target, attrs: move attrs })
+}
+
+/// Extracts trailing callout markers (e.g. `// <1>`, `# <1> <2>`, `<1>`) from a code line.
+priv fn parse_code_line(line: str) -> CodeLine {
+    let callouts: Vec<u64> = []
+    let work: str = trim_end_ascii(line)
+    let rev_nums: Vec<u64> = []
+    loop {
+        if !work.ends_with(">") {
+            break
+        }
+        // Scan backwards for `<digits>`
+        let n: u64 = work.len()
+        let j: u64 = n - 1u64
+        while j > 0u64 && is_ascii_digit(work.byte(j - 1u64)) {
+            j -= 1u64
+        }
+        if j == n - 1u64 || j == 0u64 || work.byte(j - 1u64) != 60u8 {
+            break
+        }
+        let num_s: str = safe_slice(work, j, n - 1u64)
+        let .Some(num) = parse_u64_ascii(num_s) else { break }
+        if num == 0u64 {
+            break
+        }
+        let before: str = trim_end_ascii(safe_slice(work, 0u64, j - 1u64))
+        // Accept callout if separated by whitespace or comment prefix (`//`, `#`, `--`, `;`).
+        let ok_sep: bool = before.len() < j - 1u64 || before.is_empty()
+            || before.ends_with("//") || before.ends_with("#") || before.ends_with("--") || before.ends_with(";")
+        if !ok_sep {
+            break
+        }
+        rev_nums.push(num)
+        // Strip optional comment prefix right before the callout if present.
+        if before.ends_with("//") {
+            work = trim_end_ascii(safe_slice(before, 0u64, before.len() - 2u64))
+        } else if before.ends_with("--") {
+            work = trim_end_ascii(safe_slice(before, 0u64, before.len() - 2u64))
+        } else if before.ends_with("#") {
+            work = trim_end_ascii(safe_slice(before, 0u64, before.len() - 1u64))
+        } else if before.ends_with(";") {
+            work = trim_end_ascii(safe_slice(before, 0u64, before.len() - 1u64))
+        } else {
+            work = before
+        }
+    }
+    if rev_nums.is_empty() {
+        return CodeLine { text: line.clone(), callouts }
+    }
+    let k: u64 = rev_nums.len()
+    while k > 0u64 {
+        k -= 1u64
+        callouts.push(rev_nums[k])
+    }
+    CodeLine { text: work, callouts }
+}
+
+/// Matched standard list item marker (unordered `*`/`-` or ordered `.`/`1.`).
+priv struct StdListMarker {
+    priv is_ordered: bool,
+    priv ordered_style: OrderedStyle,
+    priv level: u64,
+    priv marker: str,
+    priv rest: str,
+}
+
+/// Detects an unordered (`*`..`*****`, `-`) or ordered (`.`..`.....`, `1.`) list item marker.
+priv fn match_std_list_marker(line: str) -> Option<StdListMarker> {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_hspace(line.byte(i)) {
+        i += 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let b0: u8 = line.byte(i)
+    // Unordered `- `
+    if b0 == 45u8 && i + 1u64 < n && is_ascii_hspace(line.byte(i + 1u64)) {
+        return .Some(StdListMarker {
+            is_ordered: false,
+            ordered_style: .Arabic,
+            level: 1u64,
+            marker: "-",
+            rest: trim_start_ascii(safe_slice(line, i + 2u64, n)),
+        })
+    }
+    // Unordered `*`..`*****` followed by space/tab
+    if b0 == 42u8 {
+        let k: u64 = i
+        while k < n && line.byte(k) == 42u8 {
+            k += 1u64
+        }
+        let count: u64 = k - i
+        if count >= 1u64 && count <= 5u64 && k < n && is_ascii_hspace(line.byte(k)) {
+            return .Some(StdListMarker {
+                is_ordered: false,
+                ordered_style: .Arabic,
+                level: count,
+                marker: safe_slice(line, i, k),
+                rest: trim_start_ascii(safe_slice(line, k + 1u64, n)),
+            })
+        }
+    }
+    // Ordered `.`..`.....` followed by space/tab
+    if b0 == 46u8 {
+        let k: u64 = i
+        while k < n && line.byte(k) == 46u8 {
+            k += 1u64
+        }
+        let count: u64 = k - i
+        if count >= 1u64 && count <= 5u64 && k < n && is_ascii_hspace(line.byte(k)) {
+            return .Some(StdListMarker {
+                is_ordered: true,
+                ordered_style: .Arabic,
+                level: count,
+                marker: safe_slice(line, i, k),
+                rest: trim_start_ascii(safe_slice(line, k + 1u64, n)),
+            })
+        }
+    }
+    // Explicit numeric ordered `1. `
+    if is_ascii_digit(b0) {
+        let k: u64 = i
+        while k < n && is_ascii_digit(line.byte(k)) {
+            k += 1u64
+        }
+        if k + 1u64 < n && line.byte(k) == 46u8 && is_ascii_hspace(line.byte(k + 1u64)) {
+            return .Some(StdListMarker {
+                is_ordered: true,
+                ordered_style: .Arabic,
+                level: 1u64,
+                marker: safe_slice(line, i, k + 1u64),
+                rest: trim_start_ascii(safe_slice(line, k + 2u64, n)),
+            })
+        }
+    }
+    .None
+}
+
+/// Matched callout list item (`<1> explanation` or `<.> explanation`).
+priv struct CalloutMarker {
+    priv number: u64,
+    priv auto_num: bool,
+    priv rest: str,
+}
+
+/// Matches a callout list item line `<1> text` or `<.> text`.
+priv fn match_callout_marker(line: str) -> Option<CalloutMarker> {
+    let t: str = trim_start_ascii(line)
+    let n: u64 = t.len()
+    if n < 4u64 || t.byte(0u64) != 60u8 {
+        return .None
+    }
+    if t.starts_with("<.> ") || t.starts_with("<.>\t") {
+        return .Some(CalloutMarker {
+            number: 0u64,
+            auto_num: true,
+            rest: trim_start_ascii(safe_slice(t, 4u64, n)),
+        })
+    }
+    let j: u64 = 1u64
+    while j < n && is_ascii_digit(t.byte(j)) {
+        j += 1u64
+    }
+    if j == 1u64 || j + 1u64 >= n || t.byte(j) != 62u8 || !is_ascii_hspace(t.byte(j + 1u64)) {
+        return .None
+    }
+    let num_s: str = safe_slice(t, 1u64, j)
+    let .Some(num) = parse_u64_ascii(num_s) else { return .None }
+    if num == 0u64 {
+        return .None
+    }
+    .Some(CalloutMarker {
+        number: num,
+        auto_num: false,
+        rest: trim_start_ascii(safe_slice(t, j + 2u64, n)),
+    })
+}
+
+/// Matched description list entry (`term:: desc`, `term::: desc`, `term;; desc`).
+priv struct DescMarker {
+    priv term: str,
+    priv delim: str,
+    priv rest: str,
+}
+
+/// Matches a description list term line (`term::`, `term:::`, `term::::`, `term;;`).
+priv fn match_desc_marker(line: str) -> Option<DescMarker> {
+    let t: str = trim_start_ascii(line)
+    if t.is_empty() || t.byte(0u64) == 58u8 || t.starts_with("//") {
+        return .None
+    }
+    // Reject block macros like `image::foo.png[]`.
+    if match_block_macro(t).is_some() {
+        return .None
+    }
+    let n: u64 = t.len()
+    let i: u64 = 1u64
+    while i + 1u64 < n {
+        let b: u8 = t.byte(i)
+        if b == 58u8 && t.byte(i + 1u64) == 58u8 {
+            // Skip `://` in URLs
+            if i + 2u64 < n && t.byte(i + 2u64) == 47u8 {
+                i += 2u64
+                continue
+            }
+            let d_end: u64 = i + 2u64
+            while d_end < n && d_end - i < 4u64 && t.byte(d_end) == 58u8 {
+                d_end += 1u64
+            }
+            if d_end == n || is_ascii_hspace(t.byte(d_end)) {
+                let term: str = trim_end_ascii(safe_slice(t, 0u64, i))
+                if !term.is_empty() {
+                    let delim: str = safe_slice(t, i, d_end)
+                    let rest: str = trim_start_ascii(safe_slice(t, d_end, n))
+                    return .Some(DescMarker { term: move term, delim: move delim, rest: move rest })
+                }
+            }
+            i = d_end
+            continue
+        }
+        if b == 59u8 && t.byte(i + 1u64) == 59u8 {
+            let d_end: u64 = i + 2u64
+            if d_end == n || is_ascii_hspace(t.byte(d_end)) {
+                let term: str = trim_end_ascii(safe_slice(t, 0u64, i))
+                if !term.is_empty() {
+                    let rest: str = trim_start_ascii(safe_slice(t, d_end, n))
+                    return .Some(DescMarker { term: move term, delim: ";;", rest: move rest })
+                }
+            }
+            i = d_end
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Checks if a line starts a new structural block boundary (ending a paragraph or list item).
+priv fn is_block_boundary(line: str) -> bool {
+    if is_blank_line(line) { return true }
+    if trim_ascii(line) == "+" { return true }
+    if is_line_comment(line) { return true }
+    if is_thematic_break(line) || is_page_break(line) { return true }
+    if is_table_delim(line) { return true }
+    if match_delimiter(line).is_some() { return true }
+    if match_heading(line).is_some() { return true }
+    if match_block_anchor(line).is_some() { return true }
+    if match_block_attrlist(line).is_some() { return true }
+    if match_block_title(line).is_some() { return true }
+    if match_block_macro(line).is_some() { return true }
+    if match_std_list_marker(line).is_some() { return true }
+    if match_callout_marker(line).is_some() { return true }
+    if match_desc_marker(line).is_some() { return true }
+    false
+}
+
+/// Parses a `cols="..."` table column specification (e.g. `"1,2,1"`, `"3*"`, `"<,^,>m"`, `"25%,75%"`).
+priv fn parse_cols_spec(spec: str) -> Vec<ColumnSpec> {
+    let cols: Vec<ColumnSpec> = []
+    let trimmed: str = trim_ascii(spec)
+    if trimmed.is_empty() {
+        return cols
+    }
+    // Check bare integer column count (e.g. `cols="3"` -> 3 equal columns)
+    if parse_u64_ascii(trimmed) is .Some(cnt) {
+        let clamped: u64 = if cnt > 64u64 { 64u64 } else { cnt }
+        for _ in 0u64..clamped {
+            cols.push(ColumnSpec.default())
+        }
+        return cols
+    }
+    let parts: Vec<str> = trimmed.split(",")
+    for raw_part in parts {
+        let p: str = trim_ascii(raw_part)
+        if p.is_empty() {
+            continue
+        }
+        let n: u64 = p.len()
+        let i: u64 = 0u64
+        let repeat: u64 = 1u64
+        // Optional multiplier `N*`
+        let mult_start: u64 = i
+        while i < n && is_ascii_digit(p.byte(i)) {
+            i += 1u64
+        }
+        if i > mult_start && i < n && p.byte(i) == 42u8 {
+            if parse_u64_ascii(safe_slice(p, mult_start, i)) is .Some(m) {
+                repeat = if m == 0u64 { 1u64 } else if m > 64u64 { 64u64 } else { m }
+            }
+            i += 1u64
+        } else {
+            i = mult_start
+        }
+        let halign: HAlign = .Left
+        let valign: VAlign = .Top
+        let width: u64 = 1u64
+        let is_percent: bool = false
+        let is_auto: bool = false
+        let style: CellStyle = .Default
+
+        // Parse alignment (`<`, `^`, `>`, `.<`, `.^`, `.>`) and width (`~`, `N`, `N%`) in either order.
+        let parsed_width: bool = false
+        while i < n {
+            let b: u8 = p.byte(i)
+            if b == 60u8 {
+                halign = .Left
+                i += 1u64
+            } else if b == 94u8 {
+                halign = .Center
+                i += 1u64
+            } else if b == 62u8 {
+                halign = .Right
+                i += 1u64
+            } else if b == 46u8 && i + 1u64 < n {
+                let b2: u8 = p.byte(i + 1u64)
+                if b2 == 60u8 {
+                    valign = .Top
+                    i += 2u64
+                } else if b2 == 94u8 {
+                    valign = .Middle
+                    i += 2u64
+                } else if b2 == 62u8 {
+                    valign = .Bottom
+                    i += 2u64
+                } else {
+                    break
+                }
+            } else if !parsed_width && b == 126u8 {
+                is_auto = true
+                parsed_width = true
+                i += 1u64
+            } else if !parsed_width && is_ascii_digit(b) {
+                let w_start: u64 = i
+                while i < n && is_ascii_digit(p.byte(i)) {
+                    i += 1u64
+                }
+                if parse_u64_ascii(safe_slice(p, w_start, i)) is .Some(w) {
+                    width = if w == 0u64 { 1u64 } else { w }
+                }
+                if i < n && p.byte(i) == 37u8 {
+                    is_percent = true
+                    i += 1u64
+                }
+                parsed_width = true
+            } else {
+                break
+            }
+        }
+        // Optional cell style letter (`a`, `e`, `h`, `l`, `m`, `s`, `d`)
+        if i < n {
+            style = match to_ascii_lower_byte(p.byte(i)) {
+                97u8 => .AsciiDoc,
+                101u8 => .Emphasis,
+                104u8 => .Header,
+                108u8 => .Literal,
+                109u8 => .Monospace,
+                115u8 => .Strong,
+                _ => .Default,
+            }
+        }
+        for _ in 0u64..repeat {
+            if cols.len() >= 64u64 {
+                break
+            }
+            cols.push(ColumnSpec { width, is_percent, is_auto, halign, valign, style })
+        }
+    }
+    cols
+}
+
+/// Parsed cell specifier prefix before `|` (e.g. `2+|`, `.2+|`, `2.3+^a|`, `3*|`).
+@derive(Copy)
+priv struct CellSpecPrefix {
+    priv repeat: u64,
+    priv colspan: u64,
+    priv rowspan: u64,
+    priv halign: Option<HAlign>,
+    priv valign: Option<VAlign>,
+    priv style: Option<CellStyle>,
+}
+
+/// Tries to parse a cell specifier token immediately preceding `|` (returns `.None` if not a valid spec).
+priv fn parse_cell_spec_prefix(tok: str) -> Option<CellSpecPrefix> {
+    let n: u64 = tok.len()
+    if n == 0u64 {
+        return .Some(CellSpecPrefix {
+            repeat: 1u64,
+            colspan: 1u64,
+            rowspan: 1u64,
+            halign: .None,
+            valign: .None,
+            style: .None,
+        })
+    }
+    let i: u64 = 0u64
+    let repeat: u64 = 1u64
+    let colspan: u64 = 1u64
+    let rowspan: u64 = 1u64
+    let halign: Option<HAlign> = .None
+    let valign: Option<VAlign> = .None
+    let style: Option<CellStyle> = .None
+
+    // Check span (`C+`, `.R+`, `C.R+`) or multiplier (`N*`)
+    if is_ascii_digit(tok.byte(i)) || tok.byte(i) == 46u8 {
+        let save_i: u64 = i
+        let c_start: u64 = i
+        while i < n && is_ascii_digit(tok.byte(i)) {
+            i += 1u64
+        }
+        let has_c: bool = i > c_start
+        let c_val: u64 = if has_c {
+            parse_u64_ascii(safe_slice(tok, c_start, i)) ?? 1u64
+        } else {
+            1u64
+        }
+        if has_c && i < n && tok.byte(i) == 42u8 {
+            repeat = if c_val == 0u64 { 1u64 } else if c_val > 32u64 { 32u64 } else { c_val }
+            i += 1u64
+        } else if i < n && tok.byte(i) == 43u8 && has_c {
+            colspan = if c_val == 0u64 { 1u64 } else if c_val > 64u64 { 64u64 } else { c_val }
+            i += 1u64
+        } else if i < n && tok.byte(i) == 46u8 {
+            let dot_pos: u64 = i
+            i += 1u64
+            let r_start: u64 = i
+            while i < n && is_ascii_digit(tok.byte(i)) {
+                i += 1u64
+            }
+            if i > r_start && i < n && tok.byte(i) == 43u8 {
+                let r_val: u64 = parse_u64_ascii(safe_slice(tok, r_start, i)) ?? 1u64
+                if has_c {
+                    colspan = if c_val == 0u64 { 1u64 } else if c_val > 64u64 { 64u64 } else { c_val }
+                }
+                rowspan = if r_val == 0u64 { 1u64 } else if r_val > 64u64 { 64u64 } else { r_val }
+                i += 1u64
+            } else {
+                // Might be `.^` / `.<` / `.>` vertical align instead of `.2+`!
+                i = save_i
+                let _ = dot_pos
+            }
+        } else {
+            return .None
+        }
+    }
+
+    // Alignment specifiers
+    while i < n {
+        let b: u8 = tok.byte(i)
+        if b == 60u8 {
+            halign = .Some(.Left)
+            i += 1u64
+        } else if b == 94u8 {
+            halign = .Some(.Center)
+            i += 1u64
+        } else if b == 62u8 {
+            halign = .Some(.Right)
+            i += 1u64
+        } else if b == 46u8 && i + 1u64 < n {
+            let b2: u8 = tok.byte(i + 1u64)
+            if b2 == 60u8 {
+                valign = .Some(.Top)
+                i += 2u64
+            } else if b2 == 94u8 {
+                valign = .Some(.Middle)
+                i += 2u64
+            } else if b2 == 62u8 {
+                valign = .Some(.Bottom)
+                i += 2u64
+            } else {
+                return .None
+            }
+        } else {
+            break
+        }
+    }
+
+    // Single cell style character at end (`a`, `e`, `h`, `l`, `m`, `s`, `d`)
+    if i < n {
+        if i + 1u64 != n {
+            return .None
+        }
+        let s_opt: Option<CellStyle> = match tok.byte(i) {
+            97u8 => .Some(.AsciiDoc),
+            101u8 => .Some(.Emphasis),
+            104u8 => .Some(.Header),
+            108u8 => .Some(.Literal),
+            109u8 => .Some(.Monospace),
+            115u8 => .Some(.Strong),
+            100u8 => .Some(.Default),
+            _ => .None,
+        }
+        if s_opt.is_none() {
+            return .None
+        }
+        style = s_opt
+        i += 1u64
+    }
+
+    if i != n {
+        return .None
+    }
+    .Some(CellSpecPrefix { repeat, colspan, rowspan, halign, valign, style })
+}
+
+/// Raw tokenized cell inside a pipe table before row packing.
+priv struct RawTableCell {
+    priv spec: CellSpecPrefix,
+    priv raw: str,
+    priv line_idx: u64,
+}
+
+/// Tokenizes all cells inside a pipe table body (`body_lines`).
+priv fn tokenize_table_cells(body_lines: Vec<str>) -> Vec<RawTableCell> {
+    let cells: Vec<RawTableCell> = []
+    let has_open: bool = false
+    let cur_spec: CellSpecPrefix = CellSpecPrefix {
+        repeat: 1u64,
+        colspan: 1u64,
+        rowspan: 1u64,
+        halign: .None,
+        valign: .None,
+        style: .None,
+    }
+    let cur_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cur_line_idx: u64 = 0u64
+
+    for li in 0u64..body_lines.len() {
+        let line: str = body_lines[li]
+        let n: u64 = line.len()
+        if is_blank_line(line) {
+            if has_open {
+                cur_buf.push_byte(10u8)
+            }
+            continue
+        }
+        let line_started_cell: bool = false
+        let i: u64 = 0u64
+        while i < n {
+            // Check for escaped `\|`
+            if line.byte(i) == 92u8 && i + 1u64 < n && line.byte(i + 1u64) == 124u8 {
+                if has_open {
+                    cur_buf.push_byte(124u8)
+                }
+                i += 2u64
+                continue
+            }
+            // Check if a cell delimiter (with optional specifier prefix) begins at `i`
+            let at_token_start: bool = i == 0u64 || is_ascii_hspace(line.byte(i - 1u64))
+            if at_token_start {
+                // Skip leading horizontal space at line start
+                let scan: u64 = i
+                if i == 0u64 {
+                    while scan < n && is_ascii_hspace(line.byte(scan)) {
+                        scan += 1u64
+                    }
+                }
+                // Find next unescaped `|` without whitespace between `scan` and `|`
+                let p: u64 = scan
+                while p < n && line.byte(p) != 124u8 && !is_ascii_hspace(line.byte(p)) {
+                    p += 1u64
+                }
+                if p < n && line.byte(p) == 124u8 {
+                    let prefix_tok: str = safe_slice(line, scan, p)
+                    if parse_cell_spec_prefix(prefix_tok) is .Some(parsed_spec) {
+                        if has_open {
+                            let content: str = trim_ascii(bytes_to_str(move cur_buf))
+                            cur_buf = std.bytes.Bytes.new()
+                            for _ in 0u64..cur_spec.repeat {
+                                cells.push(RawTableCell {
+                                    spec: cur_spec,
+                                    raw: content.clone(),
+                                    line_idx: cur_line_idx,
+                                })
+                            }
+                        }
+                        cur_spec = parsed_spec
+                        cur_line_idx = li
+                        has_open = true
+                        line_started_cell = true
+                        i = p + 1u64
+                        continue
+                    }
+                }
+            }
+            if has_open {
+                if i == 0u64 && !line_started_cell && !cur_buf.is_empty() {
+                    cur_buf.push_byte(10u8)
+                }
+                cur_buf.push_byte(line.byte(i))
+            }
+            i += 1u64
+        }
+        if has_open && !line_started_cell {
+            // Line continued previous cell; newline handled on next continuation line.
+        }
+    }
+
+    if has_open {
+        let content: str = trim_ascii(bytes_to_str(move cur_buf))
+        for _ in 0u64..cur_spec.repeat {
+            cells.push(RawTableCell {
+                spec: cur_spec,
+                raw: content.clone(),
+                line_idx: cur_line_idx,
+            })
+        }
+    }
+    cells
+}
+
+/// Parses an AsciiDoc pipe table (`|=== ... |===`).
+priv fn parse_pipe_table(
+    mut p: BlockParser,
+    move meta: BlockMeta,
+    body_lines: Vec<str>,
+    depth: u64,
+) -> Block {
+    let raw_cells: Vec<RawTableCell> = tokenize_table_cells(body_lines)
+    let columns: Vec<ColumnSpec> = match meta.get_named("cols") {
+        .Some(cs) => parse_cols_spec(cs),
+        .None => [],
+    }
+
+    // Infer column count from first non-blank line if `cols` was omitted.
+    if columns.is_empty() {
+        let first_line: Option<u64> = .None
+        let inferred: u64 = 0u64
+        for rc in raw_cells {
+            match first_line {
+                .None => {
+                    first_line = .Some(rc.line_idx)
+                    inferred += rc.spec.colspan
+                }
+                .Some(fl) => {
+                    if rc.line_idx == fl {
+                        inferred += rc.spec.colspan
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        let col_cnt: u64 = if inferred == 0u64 { 1u64 } else if inferred > 64u64 { 64u64 } else { inferred }
+        for _ in 0u64..col_cnt {
+            columns.push(ColumnSpec.default())
+        }
+    }
+
+    let num_cols: u64 = columns.len()
+    // Detect implicit header: first non-blank line followed immediately by a blank line.
+    let implicit_header: bool = false
+    let first_nb: Option<u64> = .None
+    for li in 0u64..body_lines.len() {
+        if !is_blank_line(body_lines[li]) {
+            first_nb = .Some(li)
+            break
+        }
+    }
+    if first_nb is .Some(fl) {
+        if fl + 1u64 < body_lines.len() && is_blank_line(body_lines[fl + 1u64]) {
+            // Check that there is at least one more non-blank line after the blank line.
+            for lj in (fl + 2u64)..body_lines.len() {
+                if !is_blank_line(body_lines[lj]) {
+                    implicit_header = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Pack cells into rows while tracking active rowspans per column.
+    let all_rows: Vec<TableRow> = []
+    let rowspans: Vec<u64> = Vec.filled(num_cols, 0u64)
+    let cur_row: Vec<TableCell> = []
+    let col_idx: u64 = 0u64
+    let max_depth: u64 = p.inline_st.opts.effective_max_depth()
+
+    for rc in move raw_cells {
+        // Advance past occupied rowspan columns, wrapping to new rows as needed.
+        loop {
+            while col_idx < num_cols && rowspans[col_idx] > 0u64 {
+                col_idx += 1u64
+            }
+            if col_idx < num_cols {
+                break
+            }
+            all_rows.push(TableRow { cells: cur_row })
+            cur_row = []
+            for c in 0u64..num_cols {
+                if rowspans[c] > 0u64 {
+                    rowspans[c] -= 1u64
+                }
+            }
+            col_idx = 0u64
+        }
+
+        let col_spec: ColumnSpec = columns[col_idx]
+        let eff_halign: HAlign = rc.spec.halign ?? col_spec.halign
+        let eff_valign: VAlign = rc.spec.valign ?? col_spec.valign
+        let eff_style: CellStyle = rc.spec.style ?? col_spec.style
+        let avail: u64 = num_cols - col_idx
+        let eff_colspan: u64 = if rc.spec.colspan > avail { avail } else { rc.spec.colspan }
+        let eff_rowspan: u64 = rc.spec.rowspan
+
+        let cell_inlines: Vec<Inline> = []
+        let cell_blocks: Vec<Block> = []
+        match eff_style {
+            .AsciiDoc => {
+                if depth + 1u64 < max_depth {
+                    let sub_lines: Vec<str> = split_lines(rc.raw)
+                    cell_blocks = parse_blocks_from_lines(mut p, sub_lines, depth + 1u64)
+                } else {
+                    cell_inlines = [Inline.Text(rc.raw.clone())]
+                }
+            }
+            .Literal => {
+                cell_inlines = [Inline.Text(rc.raw.clone())]
+            }
+            _ => {
+                cell_inlines = parse_inlines_with_state(rc.raw, mut p.inline_st)
+            }
+        }
+
+        cur_row.push(TableCell {
+            colspan: eff_colspan,
+            rowspan: eff_rowspan,
+            halign: eff_halign,
+            valign: eff_valign,
+            style: eff_style,
+            raw: rc.raw,
+            inlines: cell_inlines,
+            blocks: cell_blocks,
+        })
+
+        if eff_rowspan > 1u64 {
+            for s in 0u64..eff_colspan {
+                if col_idx + s < num_cols {
+                    rowspans[col_idx + s] = eff_rowspan
+                }
+            }
+        }
+        col_idx += eff_colspan
+
+        // Check if row is now full
+        while col_idx < num_cols && rowspans[col_idx] > 0u64 {
+            col_idx += 1u64
+        }
+        if col_idx >= num_cols {
+            all_rows.push(TableRow { cells: cur_row })
+            cur_row = []
+            for c in 0u64..num_cols {
+                if rowspans[c] > 0u64 {
+                    rowspans[c] -= 1u64
+                }
+            }
+            col_idx = 0u64
+        }
+    }
+
+    if !cur_row.is_empty() {
+        all_rows.push(TableRow { cells: cur_row })
+    }
+
+    let want_header: bool = meta.has_option("header")
+        || (!meta.has_option("noheader") && implicit_header && all_rows.len() >= 2u64)
+    let want_footer: bool = meta.has_option("footer")
+
+    let head: Vec<TableRow> = []
+    let body: Vec<TableRow> = []
+    let foot: Vec<TableRow> = []
+    let total_rows: u64 = all_rows.len()
+    for ri in 0u64..total_rows {
+        let row: TableRow = all_rows[ri].clone()
+        if ri == 0u64 && want_header {
+            head.push(move row)
+        } else if ri + 1u64 == total_rows && want_footer && total_rows > 1u64 && !(ri == 0u64 && want_header) {
+            foot.push(move row)
+        } else {
+            body.push(move row)
+        }
+    }
+
+    Block.Table(Table { meta, columns, head, body, foot })
+}
+
+/// Extracts optional checklist prefix (`[ ] `, `[x] `, `[*] `) from an unordered list item's text.
+priv fn extract_checklist(raw: str) -> (CheckState, str) {
+    if raw.starts_with("[ ] ") {
+        return (.Unchecked, trim_start_ascii(safe_slice(raw, 4u64, raw.len())))
+    }
+    if raw.starts_with("[x] ") || raw.starts_with("[*] ") || raw.starts_with("[X] ") {
+        return (.Checked, trim_start_ascii(safe_slice(raw, 4u64, raw.len())))
+    }
+    if raw == "[ ]" {
+        return (.Unchecked, "")
+    }
+    if raw == "[x]" || raw == "[*]" || raw == "[X]" {
+        return (.Checked, "")
+    }
+    (.None, raw.clone())
+}
+
+/// Determines the ordered list style from `meta` (e.g. `[loweralpha]`, `[upperroman]`).
+priv fn ordered_style_from_meta(meta: BlockMeta, fallback: OrderedStyle) -> OrderedStyle {
+    match meta.style {
+        .None => fallback,
+        .Some(s) => {
+            match to_ascii_lower(s) {
+                "arabic" => .Arabic,
+                "loweralpha" => .LowerAlpha,
+                "upperalpha" => .UpperAlpha,
+                "lowerroman" => .LowerRoman,
+                "upperroman" => .UpperRoman,
+                _ => fallback,
+            }
+        }
+    }
+}
+
+/// Parses one single attached block (used after a `+` list continuation line).
+priv fn parse_one_block(
+    mut p: BlockParser,
+    lines: Vec<str>,
+    mut idx: u64,
+    depth: u64,
+) -> Option<Block> {
+    let max_depth: u64 = p.inline_st.opts.effective_max_depth()
+    if depth >= max_depth || idx >= lines.len() {
+        return .None
+    }
+    let meta: BlockMeta = BlockMeta.empty()
+    while idx < lines.len() {
+        let line: str = lines[idx]
+        if is_line_comment(line) {
+            idx += 1u64
+            continue
+        }
+        if is_fence_delim(line, 47u8) {
+            let flen: u64 = trim_end_ascii(line).len()
+            idx += 1u64
+            while idx < lines.len() {
+                if is_fence_delim(lines[idx], 47u8) && trim_end_ascii(lines[idx]).len() == flen {
+                    idx += 1u64
+                    break
+                }
+                idx += 1u64
+            }
+            continue
+        }
+        if match_block_anchor(line) is .Some(a) {
+            meta.id = .Some(a.0)
+            if a.1.is_some() {
+                meta.reftext = a.1
+            }
+            idx += 1u64
+            continue
+        }
+        if match_block_title(line) is .Some(t) {
+            let t_inlines: Vec<Inline> = parse_inlines_with_state(t, mut p.inline_st)
+            meta.title = .Some(inlines_to_plain_text(t_inlines))
+            meta.title_inlines = t_inlines
+            idx += 1u64
+            continue
+        }
+        if match_block_attrlist(line) is .Some(ab) {
+            apply_block_attrlist(ab, mut meta, p.inline_st.attrs, p.inline_st.opts.effective_max_attr_depth(), mut p.inline_st.warnings)
+            idx += 1u64
+            continue
+        }
+        break
+    }
+    if idx >= lines.len() || is_blank_line(lines[idx]) {
+        return .None
+    }
+    parse_block_at(mut p, lines, mut idx, move meta, depth)
+}
+
+/// Parses an unordered or ordered list (recursively handling nested lists and `+` continuations).
+priv fn parse_std_list(
+    mut p: BlockParser,
+    lines: Vec<str>,
+    mut idx: u64,
+    move meta: BlockMeta,
+    base_ordered: bool,
+    base_level: u64,
+    base_style: OrderedStyle,
+    depth: u64,
+) -> Block {
+    let max_depth: u64 = p.inline_st.opts.effective_max_depth()
+    let items: Vec<ListItem> = []
+    let start_num: u64 = match meta.get_named("start") {
+        .Some(s) => parse_u64_ascii(s) ?? 1u64,
+        .None => 1u64,
+    }
+    let eff_style: OrderedStyle = ordered_style_from_meta(meta, base_style)
+
+    while idx < lines.len() {
+        let m_opt: Option<StdListMarker> = match_std_list_marker(lines[idx])
+        let .Some(m) = m_opt else { break }
+        if m.is_ordered != base_ordered || m.level != base_level {
+            break
+        }
+        let check: CheckState = .None
+        let first_text: str = m.rest.clone()
+        if !base_ordered {
+            let (cs, stripped) = extract_checklist(first_text)
+            check = cs
+            first_text = stripped
+        }
+        let text_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        text_buf.push_str(first_text)
+        idx += 1u64
+
+        // Collect continuation text lines belonging to this list item.
+        while idx < lines.len() {
+            let ln: str = lines[idx]
+            if is_block_boundary(ln) {
+                break
+            }
+            text_buf.push_byte(10u8)
+            text_buf.push_str(trim_start_ascii(ln))
+            idx += 1u64
+        }
+
+        let item_inlines: Vec<Inline> = parse_inlines_with_state(bytes_to_str(move text_buf), mut p.inline_st)
+        let item_blocks: Vec<Block> = []
+
+        // Handle nested lists and explicit `+` continuation blocks attached to this item.
+        loop {
+            // Skip blank lines only if followed by a nested list or another same-list item?
+            // Check `+` continuation immediately (no blank line before `+`).
+            if idx < lines.len() && trim_ascii(lines[idx]) == "+" {
+                idx += 1u64
+                if depth + 1u64 < max_depth {
+                    if parse_one_block(mut p, lines, mut idx, depth + 1u64) is .Some(blk) {
+                        item_blocks.push(blk)
+                        continue
+                    }
+                }
+                break
+            }
+            // Check nested sub-list (deeper level of same kind, or different list kind while nested)
+            let peek: u64 = idx
+            while peek < lines.len() && is_blank_line(lines[peek]) {
+                peek += 1u64
+            }
+            if peek < lines.len() {
+                if match_std_list_marker(lines[peek]) is .Some(nm) {
+                    let is_nested: bool = (nm.is_ordered == base_ordered && nm.level > base_level)
+                        || (nm.is_ordered != base_ordered && peek == idx && nm.level >= base_level)
+                    if is_nested && depth + 1u64 < max_depth {
+                        idx = peek
+                        let child_list: Block = parse_std_list(
+                            mut p,
+                            lines,
+                            mut idx,
+                            move BlockMeta.empty(),
+                            nm.is_ordered,
+                            nm.level,
+                            nm.ordered_style,
+                            depth + 1u64,
+                        )
+                        item_blocks.push(child_list)
+                        continue
+                    }
+                    // Same list continues after blank line(s)
+                    if nm.is_ordered == base_ordered && nm.level == base_level {
+                        idx = peek
+                    }
+                }
+            }
+            break
+        }
+
+        items.push(ListItem {
+            marker: m.marker,
+            check,
+            text: item_inlines,
+            blocks: item_blocks,
+        })
+    }
+
+    let kind: ListKind = if base_ordered {
+        .Ordered { style: eff_style, start: start_num }
+    } else {
+        .Unordered
+    }
+    Block.List { kind, meta, items }
+}
+
+/// Parses an AsciiDoc description list (`term:: desc`).
+priv fn parse_desc_list(
+    mut p: BlockParser,
+    lines: Vec<str>,
+    mut idx: u64,
+    move meta: BlockMeta,
+    base_delim: str,
+    depth: u64,
+) -> Block {
+    let max_depth: u64 = p.inline_st.opts.effective_max_depth()
+    let items: Vec<DescriptionItem> = []
+
+    while idx < lines.len() {
+        let dm_opt: Option<DescMarker> = match_desc_marker(lines[idx])
+        let .Some(dm) = dm_opt else { break }
+        if dm.delim != base_delim {
+            break
+        }
+        let terms: Vec<Vec<Inline>> = []
+        let desc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        terms.push(parse_inlines_with_state(dm.term, mut p.inline_st))
+        if !dm.rest.is_empty() {
+            desc_buf.push_str(dm.rest)
+        }
+        idx += 1u64
+
+        // Collect stacked terms sharing one description when `rest` was empty.
+        while desc_buf.is_empty() && idx < lines.len() {
+            if match_desc_marker(lines[idx]) is .Some(dm2) {
+                if dm2.delim == base_delim {
+                    terms.push(parse_inlines_with_state(dm2.term, mut p.inline_st))
+                    if !dm2.rest.is_empty() {
+                        desc_buf.push_str(dm2.rest)
+                    }
+                    idx += 1u64
+                    continue
+                }
+            }
+            break
+        }
+
+        // Collect description lines (either continuing same-line text or starting on next line).
+        while idx < lines.len() {
+            let ln: str = lines[idx]
+            if is_block_boundary(ln) {
+                break
+            }
+            if !desc_buf.is_empty() {
+                desc_buf.push_byte(10u8)
+            }
+            desc_buf.push_str(trim_start_ascii(ln))
+            idx += 1u64
+        }
+
+        let principal: Vec<Inline> = if desc_buf.is_empty() {
+            []
+        } else {
+            parse_inlines_with_state(bytes_to_str(move desc_buf), mut p.inline_st)
+        }
+        let item_blocks: Vec<Block> = []
+
+        // Handle `+` continuation blocks and nested sub-lists (e.g. `term:::` or `* `).
+        loop {
+            if idx < lines.len() && trim_ascii(lines[idx]) == "+" {
+                idx += 1u64
+                if depth + 1u64 < max_depth {
+                    if parse_one_block(mut p, lines, mut idx, depth + 1u64) is .Some(blk) {
+                        item_blocks.push(blk)
+                        continue
+                    }
+                }
+                break
+            }
+            let peek: u64 = idx
+            while peek < lines.len() && is_blank_line(lines[peek]) {
+                peek += 1u64
+            }
+            if peek < lines.len() {
+                if match_desc_marker(lines[peek]) is .Some(ndm) {
+                    if ndm.delim == base_delim {
+                        idx = peek
+                    } else if ndm.delim.len() > base_delim.len() && depth + 1u64 < max_depth {
+                        idx = peek
+                        let empty_m: BlockMeta = BlockMeta.empty()
+                        let sub: Block = parse_desc_list(mut p, lines, mut idx, move empty_m, ndm.delim, depth + 1u64)
+                        item_blocks.push(sub)
+                        continue
+                    }
+                } else if peek == idx {
+                    if match_std_list_marker(lines[peek]) is .Some(nm) {
+                        if depth + 1u64 < max_depth {
+                            let empty_m: BlockMeta = BlockMeta.empty()
+                            let sub: Block = parse_std_list(
+                                mut p,
+                                lines,
+                                mut idx,
+                                move empty_m,
+                                nm.is_ordered,
+                                nm.level,
+                                nm.ordered_style,
+                                depth + 1u64,
+                            )
+                            item_blocks.push(sub)
+                            continue
+                        }
+                    }
+                }
+            }
+            break
+        }
+
+        items.push(DescriptionItem { terms, principal, blocks: item_blocks })
+    }
+
+    Block.DescriptionList { meta, items }
+}
+
+/// Parses an AsciiDoc callout list (`<1> explanation`).
+priv fn parse_callout_list(
+    mut p: BlockParser,
+    lines: Vec<str>,
+    mut idx: u64,
+    move meta: BlockMeta,
+    depth: u64,
+) -> Block {
+    let max_depth: u64 = p.inline_st.opts.effective_max_depth()
+    let items: Vec<CalloutItem> = []
+    let next_auto: u64 = 1u64
+
+    while idx < lines.len() {
+        let cm_opt: Option<CalloutMarker> = match_callout_marker(lines[idx])
+        let .Some(cm) = cm_opt else { break }
+        let num: u64 = if cm.auto_num { next_auto } else { cm.number }
+        next_auto = num + 1u64
+        let text_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        text_buf.push_str(cm.rest)
+        idx += 1u64
+        while idx < lines.len() && !is_block_boundary(lines[idx]) {
+            text_buf.push_byte(10u8)
+            text_buf.push_str(trim_start_ascii(lines[idx]))
+            idx += 1u64
+        }
+        let item_inlines: Vec<Inline> = parse_inlines_with_state(bytes_to_str(move text_buf), mut p.inline_st)
+        let item_blocks: Vec<Block> = []
+        while idx < lines.len() && trim_ascii(lines[idx]) == "+" {
+            idx += 1u64
+            if depth + 1u64 < max_depth {
+                if parse_one_block(mut p, lines, mut idx, depth + 1u64) is .Some(blk) {
+                    item_blocks.push(blk)
+                    continue
+                }
+            }
+            break
+        }
+        items.push(CalloutItem { number: num, text: item_inlines, blocks: item_blocks })
+        // Allow single blank line between callout items if next is another callout item.
+        let peek: u64 = idx
+        while peek < lines.len() && is_blank_line(lines[peek]) {
+            peek += 1u64
+        }
+        if peek < lines.len() && match_callout_marker(lines[peek]).is_some() {
+            idx = peek
+        }
+    }
+
+    Block.CalloutList { meta, items }
+}
+
+/// Joins lines with `\n`.
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_str(lines[i])
+    }
+    bytes_to_str(move out)
+}
+
+/// Parses a single AsciiDoc block at `lines[idx]` with accumulated `meta`.
+priv fn parse_block_at(
+    mut p: BlockParser,
+    lines: Vec<str>,
+    mut idx: u64,
+    move meta: BlockMeta,
+    depth: u64,
+) -> Option<Block> {
+    if idx >= lines.len() {
+        return .None
+    }
+    let line: str = lines[idx]
+    let max_depth: u64 = p.inline_st.opts.effective_max_depth()
+
+    // Register block anchor ID for xref resolution if provided.
+    if meta.id is .Some(bid) {
+        let lbl: str = match meta.reftext {
+            .Some(rt) => rt.clone(),
+            .None => match meta.title {
+                .Some(t) => t.clone(),
+                .None => "",
+            },
+        }
+        p.register_id(bid, lbl)
+    }
+
+    // 1. Thematic break `'''`
+    if is_thematic_break(line) {
+        idx += 1u64
+        return .Some(Block.ThematicBreak { meta })
+    }
+
+    // 2. Page break `<<<`
+    if is_page_break(line) {
+        idx += 1u64
+        return .Some(Block.PageBreak { meta })
+    }
+
+    // 3. Section heading (`=`..`======`)
+    if match_heading(line) is .Some(hm) {
+        idx += 1u64
+        let title_inlines: Vec<Inline> = parse_inlines_with_state(hm.title_raw, mut p.inline_st)
+        let plain_title: str = inlines_to_plain_text(title_inlines)
+        let is_discrete: bool = match meta.style {
+            .Some(s) => to_ascii_lower(s) == "discrete" || to_ascii_lower(s) == "float",
+            .None => false,
+        }
+        let sec_id: str = match meta.id {
+            .Some(explicit_id) => explicit_id.clone(),
+            .None => {
+                if p.inline_st.opts.auto_section_ids && is_attr_defined(p.inline_st.attrs, "sectids") {
+                    p.generate_section_id(plain_title)
+                } else {
+                    ""
+                }
+            }
+        }
+        let ref_lbl: str = match meta.reftext {
+            .Some(rt) => rt.clone(),
+            .None => plain_title.clone(),
+        }
+        p.register_id(sec_id, ref_lbl)
+        if is_discrete {
+            return .Some(Block.DiscreteHeading {
+                level: hm.level,
+                id: sec_id,
+                meta,
+                title: plain_title,
+                title_inlines,
+            })
+        }
+        if depth == 0u64 && hm.level >= 1u64 {
+            p.toc.push(TocEntry {
+                id: sec_id.clone(),
+                level: hm.level,
+                title: plain_title.clone(),
+                title_inlines: title_inlines.clone(),
+            })
+        }
+        return .Some(Block.Section(Section {
+            level: hm.level,
+            id: sec_id,
+            meta,
+            title: plain_title,
+            title_inlines,
+            blocks: [],
+        }))
+    }
+
+    // 4. Pipe table (`|=== ... |===`)
+    if is_table_delim(line) {
+        idx += 1u64
+        let body: Vec<str> = []
+        let closed: bool = false
+        while idx < lines.len() {
+            if is_table_delim(lines[idx]) {
+                idx += 1u64
+                closed = true
+                break
+            }
+            body.push(lines[idx].clone())
+            idx += 1u64
+        }
+        if !closed {
+            p.inline_st.warnings.push(Diagnostic.new(.UnterminatedBlock, idx, "unterminated pipe table |==="))
+        }
+        return .Some(parse_pipe_table(mut p, move meta, body, depth))
+    }
+
+    // 5. Delimited blocks (`----`, `....`, `====`, `****`, `____`, `--`, `++++`, `////`)
+    if match_delimiter(line) is .Some(dm) {
+        let start_line: u64 = idx + 1u64
+        idx += 1u64
+        let inner: Vec<str> = []
+        let closed: bool = false
+        while idx < lines.len() {
+            if match_delimiter(lines[idx]) is .Some(cm) {
+                if cm.kind == dm.kind && cm.len == dm.len {
+                    idx += 1u64
+                    closed = true
+                    break
+                }
+            }
+            inner.push(lines[idx].clone())
+            idx += 1u64
+        }
+        if !closed {
+            p.inline_st.warnings.push(Diagnostic.new(.UnterminatedBlock, start_line, "unterminated delimited block"))
+        }
+        return match dm.kind {
+            .Comment => .None,
+            .Listing => {
+                let raw: str = join_lines(inner)
+                let code_lines: Vec<CodeLine> = []
+                for l in inner {
+                    code_lines.push(parse_code_line(l))
+                }
+                let lang: Option<str> = match meta.get_named("language") {
+                    .Some(l) => .Some(l),
+                    .None => {
+                        match meta.get_pos(1u64) {
+                            .Some(l) if !l.is_empty() => .Some(l),
+                            _ => .None,
+                        }
+                    }
+                }
+                .Some(Block.Listing { meta, language: lang, raw, lines: code_lines })
+            }
+            .Literal => {
+                .Some(Block.Literal { meta, raw: join_lines(inner) })
+            }
+            .Passthrough => {
+                .Some(Block.Passthrough { meta, raw: join_lines(inner) })
+            }
+            .Example => {
+                let child_blocks: Vec<Block> = if depth + 1u64 < max_depth {
+                    parse_blocks_from_lines(mut p, inner, depth + 1u64)
+                } else {
+                    p.inline_st.warnings.push(Diagnostic.new(.MaxDepthExceeded, start_line, "block nesting depth exceeded"))
+                    []
+                }
+                match style_to_admonition(meta.style) {
+                    .Some(ak) => .Some(Block.Admonition { kind: ak, meta, blocks: child_blocks }),
+                    .None => {
+                        let collapsible: bool = meta.has_option("collapsible")
+                        let open: bool = meta.has_option("open")
+                        .Some(Block.Example { meta, collapsible, open, blocks: child_blocks })
+                    }
+                }
+            }
+            .Sidebar => {
+                let child_blocks: Vec<Block> = if depth + 1u64 < max_depth {
+                    parse_blocks_from_lines(mut p, inner, depth + 1u64)
+                } else {
+                    p.inline_st.warnings.push(Diagnostic.new(.MaxDepthExceeded, start_line, "block nesting depth exceeded"))
+                    []
+                }
+                .Some(Block.Sidebar { meta, blocks: child_blocks })
+            }
+            .Quote => {
+                let attribution: Option<str> = match meta.get_pos(1u64) {
+                    .Some(a) if !a.is_empty() => .Some(a),
+                    _ => .None,
+                }
+                let citetitle: Option<str> = match meta.get_pos(2u64) {
+                    .Some(c) if !c.is_empty() => .Some(c),
+                    _ => .None,
+                }
+                let is_verse: bool = match meta.style {
+                    .Some(s) => to_ascii_lower(s) == "verse",
+                    .None => false,
+                }
+                if is_verse {
+                    let inlines: Vec<Inline> = parse_inlines_with_state(join_lines(inner), mut p.inline_st)
+                    .Some(Block.Verse { meta, attribution, citetitle, inlines })
+                } else {
+                    let child_blocks: Vec<Block> = if depth + 1u64 < max_depth {
+                        parse_blocks_from_lines(mut p, inner, depth + 1u64)
+                    } else {
+                        p.inline_st.warnings.push(Diagnostic.new(.MaxDepthExceeded, start_line, "block nesting depth exceeded"))
+                        []
+                    }
+                    .Some(Block.Quote { meta, attribution, citetitle, blocks: child_blocks })
+                }
+            }
+            .Open => {
+                let child_blocks: Vec<Block> = if depth + 1u64 < max_depth {
+                    parse_blocks_from_lines(mut p, inner, depth + 1u64)
+                } else {
+                    p.inline_st.warnings.push(Diagnostic.new(.MaxDepthExceeded, start_line, "block nesting depth exceeded"))
+                    []
+                }
+                match style_to_admonition(meta.style) {
+                    .Some(ak) => .Some(Block.Admonition { kind: ak, meta, blocks: child_blocks }),
+                    .None => {
+                        let st_low: str = match meta.style {
+                            .Some(s) => to_ascii_lower(s),
+                            .None => "",
+                        }
+                        if st_low == "quote" {
+                            let attribution: Option<str> = meta.get_pos(1u64)
+                            let citetitle: Option<str> = meta.get_pos(2u64)
+                            .Some(Block.Quote { meta, attribution, citetitle, blocks: child_blocks })
+                        } else if st_low == "sidebar" {
+                            .Some(Block.Sidebar { meta, blocks: child_blocks })
+                        } else {
+                            .Some(Block.Open { meta, blocks: child_blocks })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Block macros (`image::target[alt,w,h]` and generic `name::target[attrs]`)
+    if match_block_macro(line) is .Some(bm) {
+        idx += 1u64
+        let mname: str = to_ascii_lower(bm.name)
+        let target: str = substitute_attributes(bm.target, p.inline_st.attrs, p.inline_st.opts.effective_max_attr_depth(), mut p.inline_st.warnings)
+        if mname == "image" {
+            let (alt, width, height, link, roles) = parse_image_attrlist(bm.attrs, target)
+            for r in move roles {
+                meta.roles.push(move r)
+            }
+            return .Some(Block.BlockImage { meta, target, alt, width, height, link })
+        }
+        return .Some(Block.BlockMacro { meta, name: mname, target, attr_text: bm.attrs })
+    }
+
+    // 7. Callout list (`<1> explanation`)
+    if match_callout_marker(line).is_some() {
+        return .Some(parse_callout_list(mut p, lines, mut idx, move meta, depth))
+    }
+
+    // 8. Standard unordered / ordered list (`*`, `-`, `.`, `1.`)
+    if match_std_list_marker(line) is .Some(lm) {
+        return .Some(parse_std_list(
+            mut p,
+            lines,
+            mut idx,
+            move meta,
+            lm.is_ordered,
+            lm.level,
+            lm.ordered_style,
+            depth,
+        ))
+    }
+
+    // 9. Description list (`term:: desc`)
+    if match_desc_marker(line) is .Some(dm) {
+        return .Some(parse_desc_list(mut p, lines, mut idx, move meta, dm.delim, depth))
+    }
+
+    // 10. Admonition paragraph (`NOTE: ...`, `TIP: ...`, `IMPORTANT: ...`, `WARNING: ...`, `CAUTION: ...`)
+    if match_admonition_prefix(line) is .Some(ap) {
+        let p_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        p_buf.push_str(ap.rest)
+        idx += 1u64
+        while idx < lines.len() && !is_block_boundary(lines[idx]) {
+            p_buf.push_byte(10u8)
+            p_buf.push_str(lines[idx])
+            idx += 1u64
+        }
+        let inlines: Vec<Inline> = parse_inlines_with_state(bytes_to_str(move p_buf), mut p.inline_st)
+        let inner_para: Block = Block.Paragraph { meta: BlockMeta.empty(), inlines }
+        return .Some(Block.Admonition { kind: ap.kind, meta, blocks: [inner_para] })
+    }
+
+    // 11. Paragraph (including masquerading styles like `[source,rust]`, `[quote, Author]`, `[WARNING]`, `[pass]`, `[literal]`)
+    let para_lines: Vec<str> = []
+    para_lines.push(line.clone())
+    idx += 1u64
+    while idx < lines.len() && !is_block_boundary(lines[idx]) {
+        if parse_attr_entry(lines, idx).is_some() {
+            break
+        }
+        para_lines.push(lines[idx].clone())
+        idx += 1u64
+    }
+    let raw_para: str = join_lines(para_lines)
+
+    // Check style masquerading
+    if style_to_admonition(meta.style) is .Some(ak) {
+        let inlines: Vec<Inline> = parse_inlines_with_state(raw_para, mut p.inline_st)
+        return .Some(Block.Admonition {
+            kind: ak,
+            meta,
+            blocks: [Block.Paragraph { meta: BlockMeta.empty(), inlines }],
+        })
+    }
+    let style_low: str = match meta.style {
+        .Some(s) => to_ascii_lower(s),
+        .None => "",
+    }
+    if style_low == "source" || style_low == "listing" {
+        let code_lines: Vec<CodeLine> = []
+        for pl in para_lines {
+            code_lines.push(parse_code_line(pl))
+        }
+        let lang: Option<str> = match meta.get_named("language") {
+            .Some(l) => .Some(l),
+            .None => meta.get_pos(1u64),
+        }
+        return .Some(Block.Listing { meta, language: lang, raw: raw_para, lines: code_lines })
+    }
+    if style_low == "literal" {
+        return .Some(Block.Literal { meta, raw: raw_para })
+    }
+    if style_low == "pass" {
+        return .Some(Block.Passthrough { meta, raw: raw_para })
+    }
+    if style_low == "quote" {
+        let inlines: Vec<Inline> = parse_inlines_with_state(raw_para, mut p.inline_st)
+        return .Some(Block.Quote {
+            meta,
+            attribution: meta.get_pos(1u64),
+            citetitle: meta.get_pos(2u64),
+            blocks: [Block.Paragraph { meta: BlockMeta.empty(), inlines }],
+        })
+    }
+    if style_low == "verse" {
+        let inlines: Vec<Inline> = parse_inlines_with_state(raw_para, mut p.inline_st)
+        return .Some(Block.Verse {
+            meta,
+            attribution: meta.get_pos(1u64),
+            citetitle: meta.get_pos(2u64),
+            inlines,
+        })
+    }
+
+    let inlines: Vec<Inline> = parse_inlines_with_state(raw_para, mut p.inline_st)
+    .Some(Block.Paragraph { meta, inlines })
+}
+
+/// Parses a sequence of lines into a flat list of [[Block]] nodes (handling attributes, comments, and metadata).
+priv fn parse_blocks_from_lines(mut p: BlockParser, lines: Vec<str>, depth: u64) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    let max_depth: u64 = p.inline_st.opts.effective_max_depth()
+    if depth >= max_depth {
+        p.inline_st.warnings.push(Diagnostic.new(.MaxDepthExceeded, 0u64, "block parser depth limit exceeded"))
+        return blocks
+    }
+    let meta: BlockMeta = BlockMeta.empty()
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let line: str = lines[idx]
+
+        // Blank lines clear unattached metadata.
+        if is_blank_line(line) {
+            meta = BlockMeta.empty()
+            idx += 1u64
+            continue
+        }
+
+        // Single-line comment `//` preserves pending metadata.
+        if is_line_comment(line) {
+            idx += 1u64
+            continue
+        }
+
+        // Comment block `//// ... ////` preserves pending metadata.
+        if is_fence_delim(line, 47u8) {
+            let flen: u64 = trim_end_ascii(line).len()
+            idx += 1u64
+            while idx < lines.len() {
+                if is_fence_delim(lines[idx], 47u8) && trim_end_ascii(lines[idx]).len() == flen {
+                    idx += 1u64
+                    break
+                }
+                idx += 1u64
+            }
+            continue
+        }
+
+        // Standalone `+` outside a list is skipped cleanly.
+        if trim_ascii(line) == "+" {
+            idx += 1u64
+            continue
+        }
+
+        // Live document attribute entry (`:key: val`, `:!key:`, `:key!:`) in document body.
+        if parse_attr_entry(lines, idx) is .Some(ae) {
+            let next_i: u64 = ae.next_idx
+            apply_attr_entry(ae, mut p.inline_st.attrs, p.inline_st.opts.effective_max_attr_depth(), mut p.inline_st.warnings)
+            idx = next_i
+            continue
+        }
+
+        // Block anchor `[[id]]` or `[[id,reftext]]`
+        if match_block_anchor(line) is .Some(anc) {
+            meta.id = .Some(anc.0)
+            if anc.1.is_some() {
+                meta.reftext = anc.1
+            }
+            idx += 1u64
+            continue
+        }
+
+        // Block title `.Title`
+        if match_block_title(line) is .Some(t) {
+            let t_inlines: Vec<Inline> = parse_inlines_with_state(t, mut p.inline_st)
+            meta.title = .Some(inlines_to_plain_text(t_inlines))
+            meta.title_inlines = t_inlines
+            idx += 1u64
+            continue
+        }
+
+        // Block attribute list `[...]`
+        if match_block_attrlist(line) is .Some(ab) {
+            apply_block_attrlist(
+                ab,
+                mut meta,
+                p.inline_st.attrs,
+                p.inline_st.opts.effective_max_attr_depth(),
+                mut p.inline_st.warnings,
+            )
+            idx += 1u64
+            continue
+        }
+
+        let start_idx: u64 = idx
+        let cur_meta: BlockMeta = meta
+        meta = BlockMeta.empty()
+        if parse_block_at(mut p, lines, mut idx, move cur_meta, depth) is .Some(blk) {
+            blocks.push(move blk)
+        }
+        // Guarantee forward progress on any malformed input.
+        if idx == start_idx {
+            idx += 1u64
+        }
+    }
+    blocks
+}
+
+/// Folds a flat list of top-level blocks and `Section` markers into a nested section hierarchy.
+priv fn nest_sections(move flat: Vec<Block>) -> Vec<Block> {
+    let root: Vec<Block> = []
+    let stack: Vec<Section> = []
+    for blk in move flat {
+        match blk {
+            .Section(sec) => {
+                while !stack.is_empty() && stack[stack.len() - 1u64].level >= sec.level {
+                    let popped: Section = try { stack.pop()? } catch { NotFound { .. } => break }
+                    if stack.is_empty() {
+                        root.push(Block.Section(popped))
+                    } else {
+                        let top_i: u64 = stack.len() - 1u64
+                        stack[top_i].blocks.push(Block.Section(popped))
+                    }
+                }
+                stack.push(sec)
+            }
+            other => {
+                if stack.is_empty() {
+                    root.push(other)
+                } else {
+                    let top_i: u64 = stack.len() - 1u64
+                    stack[top_i].blocks.push(other)
+                }
+            }
+        }
+    }
+    while !stack.is_empty() {
+        let popped: Section = try { stack.pop()? } catch { NotFound { .. } => break }
+        if stack.is_empty() {
+            root.push(Block.Section(popped))
+        } else {
+            let top_i: u64 = stack.len() - 1u64
+            stack[top_i].blocks.push(Block.Section(popped))
+        }
+    }
+    root
+}
+
+/// Registers any inline `[[anchor,reftext]]` targets into `id_titles` before resolving xrefs.
+priv fn collect_inline_anchors(inlines: Vec<Inline>, mut id_titles: std.SecureMap<str, str>, depth: u64) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    for inl in inlines {
+        match inl {
+            .Anchor { id, reftext } => {
+                if !id.is_empty() && !id_titles.contains_str(id) {
+                    let lbl: str = match reftext {
+                        .Some(rt) => rt.clone(),
+                        .None => id.clone(),
+                    }
+                    id_titles.insert(id.clone(), move lbl)
+                }
+            }
+            .Formatted { children, .. } => {
+                let ch: Vec<Inline> = children.clone()
+                collect_inline_anchors(ch, mut id_titles, depth + 1u64)
+            }
+            .Link { label, .. } => {
+                let lb: Vec<Inline> = label.clone()
+                collect_inline_anchors(lb, mut id_titles, depth + 1u64)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Resolves unlabeled `Inline.Xref` nodes using the collected `id_titles` table.
+priv fn resolve_inlines_xrefs(mut inlines: Vec<Inline>, id_titles: std.SecureMap<str, str>, depth: u64) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    for i in 0u64..inlines.len() {
+        match inlines[i] {
+            .Xref { target, label, .. } => {
+                if label.is_none() {
+                    let lookup_key: str = if target.starts_with("#") {
+                        safe_slice(target, 1u64, target.len())
+                    } else {
+                        target.clone()
+                    }
+                    if id_titles.get_cloned_str(lookup_key) is .Some(resolved) {
+                        inlines[i] = .Xref {
+                            target: target.clone(),
+                            label: .None,
+                            resolved_label: .Some(resolved),
+                        }
+                    }
+                }
+            }
+            .Formatted { kind, id, roles, children } => {
+                let ch: Vec<Inline> = children.clone()
+                resolve_inlines_xrefs(mut ch, id_titles, depth + 1u64)
+                inlines[i] = .Formatted { kind, id: id.clone(), roles: roles.clone(), children: ch }
+            }
+            .Link { target, label, is_mailto, new_window, roles } => {
+                let lb: Vec<Inline> = label.clone()
+                resolve_inlines_xrefs(mut lb, id_titles, depth + 1u64)
+                inlines[i] = .Link { target: target.clone(), label: lb, is_mailto, new_window, roles: roles.clone() }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collects inline anchors across all blocks.
+priv fn collect_block_anchors(blocks: Vec<Block>, mut id_titles: std.SecureMap<str, str>, depth: u64) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    for blk in blocks {
+        match blk {
+            .Section(s) => {
+                collect_inline_anchors(s.title_inlines, mut id_titles, 0u64)
+                collect_block_anchors(s.blocks, mut id_titles, depth + 1u64)
+            }
+            .Paragraph { inlines, .. } => collect_inline_anchors(inlines, mut id_titles, 0u64),
+            .Verse { inlines, .. } => collect_inline_anchors(inlines, mut id_titles, 0u64),
+            .Example { blocks: bs, .. } | .Sidebar { blocks: bs, .. } | .Quote { blocks: bs, .. }
+            | .Open { blocks: bs, .. } | .Admonition { blocks: bs, .. } => {
+                collect_block_anchors(bs, mut id_titles, depth + 1u64)
+            }
+            .List { items, .. } => {
+                for it in items {
+                    collect_inline_anchors(it.text, mut id_titles, 0u64)
+                    collect_block_anchors(it.blocks, mut id_titles, depth + 1u64)
+                }
+            }
+            .DescriptionList { items, .. } => {
+                for it in items {
+                    for term in it.terms {
+                        collect_inline_anchors(term, mut id_titles, 0u64)
+                    }
+                    collect_inline_anchors(it.principal, mut id_titles, 0u64)
+                    collect_block_anchors(it.blocks, mut id_titles, depth + 1u64)
+                }
+            }
+            .CalloutList { items, .. } => {
+                for it in items {
+                    collect_inline_anchors(it.text, mut id_titles, 0u64)
+                    collect_block_anchors(it.blocks, mut id_titles, depth + 1u64)
+                }
+            }
+            .Table(t) => {
+                for r in t.head {
+                    for c in r.cells {
+                        collect_inline_anchors(c.inlines, mut id_titles, 0u64)
+                        collect_block_anchors(c.blocks, mut id_titles, depth + 1u64)
+                    }
+                }
+                for r in t.body {
+                    for c in r.cells {
+                        collect_inline_anchors(c.inlines, mut id_titles, 0u64)
+                        collect_block_anchors(c.blocks, mut id_titles, depth + 1u64)
+                    }
+                }
+                for r in t.foot {
+                    for c in r.cells {
+                        collect_inline_anchors(c.inlines, mut id_titles, 0u64)
+                        collect_block_anchors(c.blocks, mut id_titles, depth + 1u64)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Resolves unlabeled `Inline.Xref` nodes recursively across all blocks.
+priv fn resolve_blocks_xrefs(mut blocks: Vec<Block>, id_titles: std.SecureMap<str, str>, depth: u64) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    for i in 0u64..blocks.len() {
+        let cur: Block = blocks[i].clone()
+        let updated: Block = match cur {
+            .Section(s) => {
+                let mut_ti: Vec<Inline> = s.title_inlines
+                resolve_inlines_xrefs(mut mut_ti, id_titles, 0u64)
+                let mut_bs: Vec<Block> = s.blocks
+                resolve_blocks_xrefs(mut mut_bs, id_titles, depth + 1u64)
+                Block.Section(Section {
+                    level: s.level,
+                    id: s.id,
+                    meta: s.meta,
+                    title: s.title,
+                    title_inlines: mut_ti,
+                    blocks: mut_bs,
+                })
+            }
+            .Paragraph { meta, inlines } => {
+                let mut_in: Vec<Inline> = inlines
+                resolve_inlines_xrefs(mut mut_in, id_titles, 0u64)
+                Block.Paragraph { meta, inlines: mut_in }
+            }
+            .Verse { meta, attribution, citetitle, inlines } => {
+                let mut_in: Vec<Inline> = inlines
+                resolve_inlines_xrefs(mut mut_in, id_titles, 0u64)
+                Block.Verse { meta, attribution, citetitle, inlines: mut_in }
+            }
+            .Example { meta, collapsible, open, blocks: bs } => {
+                let mut_bs: Vec<Block> = bs
+                resolve_blocks_xrefs(mut mut_bs, id_titles, depth + 1u64)
+                Block.Example { meta, collapsible, open, blocks: mut_bs }
+            }
+            .Sidebar { meta, blocks: bs } => {
+                let mut_bs: Vec<Block> = bs
+                resolve_blocks_xrefs(mut mut_bs, id_titles, depth + 1u64)
+                Block.Sidebar { meta, blocks: mut_bs }
+            }
+            .Quote { meta, attribution, citetitle, blocks: bs } => {
+                let mut_bs: Vec<Block> = bs
+                resolve_blocks_xrefs(mut mut_bs, id_titles, depth + 1u64)
+                Block.Quote { meta, attribution, citetitle, blocks: mut_bs }
+            }
+            .Open { meta, blocks: bs } => {
+                let mut_bs: Vec<Block> = bs
+                resolve_blocks_xrefs(mut mut_bs, id_titles, depth + 1u64)
+                Block.Open { meta, blocks: mut_bs }
+            }
+            .Admonition { kind, meta, blocks: bs } => {
+                let mut_bs: Vec<Block> = bs
+                resolve_blocks_xrefs(mut mut_bs, id_titles, depth + 1u64)
+                Block.Admonition { kind, meta, blocks: mut_bs }
+            }
+            .List { kind, meta, items } => {
+                let new_items: Vec<ListItem> = []
+                for it in move items {
+                    let t: Vec<Inline> = it.text
+                    resolve_inlines_xrefs(mut t, id_titles, 0u64)
+                    let bs: Vec<Block> = it.blocks
+                    resolve_blocks_xrefs(mut bs, id_titles, depth + 1u64)
+                    new_items.push(ListItem { marker: it.marker, check: it.check, text: t, blocks: bs })
+                }
+                Block.List { kind, meta, items: new_items }
+            }
+            .DescriptionList { meta, items } => {
+                let new_items: Vec<DescriptionItem> = []
+                for it in move items {
+                    let new_terms: Vec<Vec<Inline>> = []
+                    for term in move it.terms {
+                        let mt: Vec<Inline> = term
+                        resolve_inlines_xrefs(mut mt, id_titles, 0u64)
+                        new_terms.push(mt)
+                    }
+                    let pr: Vec<Inline> = it.principal
+                    resolve_inlines_xrefs(mut pr, id_titles, 0u64)
+                    let bs: Vec<Block> = it.blocks
+                    resolve_blocks_xrefs(mut bs, id_titles, depth + 1u64)
+                    new_items.push(DescriptionItem { terms: new_terms, principal: pr, blocks: bs })
+                }
+                Block.DescriptionList { meta, items: new_items }
+            }
+            .CalloutList { meta, items } => {
+                let new_items: Vec<CalloutItem> = []
+                for it in move items {
+                    let t: Vec<Inline> = it.text
+                    resolve_inlines_xrefs(mut t, id_titles, 0u64)
+                    let bs: Vec<Block> = it.blocks
+                    resolve_blocks_xrefs(mut bs, id_titles, depth + 1u64)
+                    new_items.push(CalloutItem { number: it.number, text: t, blocks: bs })
+                }
+                Block.CalloutList { meta, items: new_items }
+            }
+            .Table(t) => {
+                let nh: Vec<TableRow> = resolve_table_rows_xrefs(move t.head, id_titles, depth + 1u64)
+                let nb: Vec<TableRow> = resolve_table_rows_xrefs(move t.body, id_titles, depth + 1u64)
+                let nf: Vec<TableRow> = resolve_table_rows_xrefs(move t.foot, id_titles, depth + 1u64)
+                Block.Table(Table { meta: t.meta, columns: t.columns, head: nh, body: nb, foot: nf })
+            }
+            other => other,
+        }
+        blocks[i] = updated
+    }
+}
+
+/// Helper resolving xrefs inside table rows.
+priv fn resolve_table_rows_xrefs(move rows: Vec<TableRow>, id_titles: std.SecureMap<str, str>, depth: u64) -> Vec<TableRow> {
+    let out: Vec<TableRow> = []
+    for r in move rows {
+        let new_cells: Vec<TableCell> = []
+        for c in move r.cells {
+            let ci: Vec<Inline> = c.inlines
+            resolve_inlines_xrefs(mut ci, id_titles, 0u64)
+            let cb: Vec<Block> = c.blocks
+            resolve_blocks_xrefs(mut cb, id_titles, depth + 1u64)
+            new_cells.push(TableCell {
+                colspan: c.colspan,
+                rowspan: c.rowspan,
+                halign: c.halign,
+                valign: c.valign,
+                style: c.style,
+                raw: c.raw,
+                inlines: ci,
+                blocks: cb,
+            })
+        }
+        out.push(TableRow { cells: new_cells })
+    }
+    out
+}
+
+/// Parses the optional document header (`= Title`, authors, revision, header attributes)
+/// and returns `(Option<DocumentHeader>, body_start_index)`.
+priv fn parse_document_header(mut p: BlockParser, lines: Vec<str>) -> (Option<DocumentHeader>, u64) {
+    let idx: u64 = 0u64
+    let n: u64 = lines.len()
+    let max_attr_depth: u64 = p.inline_st.opts.effective_max_attr_depth()
+
+    // Skip leading blank lines, comments, and leading attribute entries before `= Title`.
+    while idx < n {
+        let ln: str = lines[idx]
+        if is_blank_line(ln) || is_line_comment(ln) {
+            idx += 1u64
+            continue
+        }
+        if is_fence_delim(ln, 47u8) {
+            let flen: u64 = trim_end_ascii(ln).len()
+            idx += 1u64
+            while idx < n {
+                if is_fence_delim(lines[idx], 47u8) && trim_end_ascii(lines[idx]).len() == flen {
+                    idx += 1u64
+                    break
+                }
+                idx += 1u64
+            }
+            continue
+        }
+        if parse_attr_entry(lines, idx) is .Some(ae) {
+            let next_i: u64 = ae.next_idx
+            apply_attr_entry(ae, mut p.inline_st.attrs, max_attr_depth, mut p.inline_st.warnings)
+            idx = next_i
+            continue
+        }
+        break
+    }
+
+    if idx >= n {
+        return (.None, idx)
+    }
+
+    // Check for level-0 document title `= Document Title`
+    let hm_opt: Option<HeadingMatch> = match_heading(lines[idx])
+    let .Some(hm) = hm_opt else {
+        return (.None, idx)
+    }
+    if hm.level != 0u64 {
+        return (.None, idx)
+    }
+
+    let raw_title: str = hm.title_raw
+    idx += 1u64
+    let authors: Vec<Author> = []
+    let revision: Option<Revision> = .None
+
+    // Skip `//` comments right after title
+    while idx < n && is_line_comment(lines[idx]) {
+        idx += 1u64
+    }
+
+    // Optional author line (directly after title, before blank line or `:attr:`)
+    if idx < n && is_header_meta_candidate(lines[idx]) {
+        let parsed_authors: Vec<Author> = parse_author_line(lines[idx])
+        if !parsed_authors.is_empty() {
+            authors = parsed_authors
+            idx += 1u64
+            while idx < n && is_line_comment(lines[idx]) {
+                idx += 1u64
+            }
+            // Optional revision line immediately following author line
+            if idx < n && is_header_meta_candidate(lines[idx]) {
+                if parse_revision_line(lines[idx]) is .Some(rev) {
+                    revision = .Some(rev)
+                    idx += 1u64
+                }
+            }
+        }
+    }
+
+    // Consume remaining header attribute entries until first blank line or non-attribute line.
+    while idx < n {
+        let ln: str = lines[idx]
+        if is_blank_line(ln) {
+            idx += 1u64
+            break
+        }
+        if is_line_comment(ln) {
+            idx += 1u64
+            continue
+        }
+        if parse_attr_entry(lines, idx) is .Some(ae) {
+            let next_i: u64 = ae.next_idx
+            apply_attr_entry(ae, mut p.inline_st.attrs, max_attr_depth, mut p.inline_st.warnings)
+            idx = next_i
+            continue
+        }
+        break
+    }
+
+    // Parse title inlines AFTER header attributes so `{attr}` defined in the header works in the title!
+    let title_inlines: Vec<Inline> = parse_inlines_with_state(raw_title, mut p.inline_st)
+    let plain_title: str = inlines_to_plain_text(title_inlines)
+    let header: DocumentHeader = DocumentHeader {
+        title: plain_title,
+        title_inlines,
+        authors,
+        revision,
+    }
+    register_header_attrs(header, mut p.inline_st.attrs)
+    (.Some(header), idx)
+}
+
+/// Full document parsing pipeline: preprocess -> document header -> blocks -> section nesting -> xref resolution.
+priv fn parse_document_internal(src: str, opts: ParseOptions) -> Document {
+    let pre: PreprocessResult = preprocess(src, opts)
+    let attrs: AttrTable = AttrTable.new()
+    for pair in opts.initial_attributes {
+        attrs.set(pair.name, pair.value)
+    }
+    let parser: BlockParser = new_block_parser(move attrs, opts)
+    for w in move pre.warnings {
+        parser.inline_st.warnings.push(move w)
+    }
+
+    let (header, body_start) = parse_document_header(mut parser, pre.lines)
+    let body_lines: Vec<str> = []
+    for i in body_start..pre.lines.len() {
+        body_lines.push(pre.lines[i].clone())
+    }
+
+    let flat_blocks: Vec<Block> = parse_blocks_from_lines(mut parser, body_lines, 0u64)
+    let nested_blocks: Vec<Block> = nest_sections(move flat_blocks)
+
+    // Collect any inline `[[anchor]]` targets and resolve unlabeled cross-references (including forward xrefs).
+    collect_block_anchors(nested_blocks, mut parser.id_titles, 0u64)
+    resolve_blocks_xrefs(mut nested_blocks, parser.id_titles, 0u64)
+    for fi in 0u64..parser.inline_st.footnotes.len() {
+        let f_in: Vec<Inline> = parser.inline_st.footnotes[fi].inlines.clone()
+        resolve_inlines_xrefs(mut f_in, parser.id_titles, 0u64)
+        parser.inline_st.footnotes[fi].inlines = f_in
+    }
+
+    Document {
+        header,
+        attributes: parser.inline_st.attrs,
+        blocks: nested_blocks,
+        toc: parser.toc,
+        footnotes: parser.inline_st.footnotes,
+        warnings: parser.inline_st.warnings,
+    }
+}

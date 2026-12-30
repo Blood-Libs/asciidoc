@@ -1,0 +1,128 @@
+/// Property-based and trap-free fuzzing tests driven by `std.Tape`.
+namespace asciidoc
+
+/// Draws a random AsciiDoc-rich ASCII string mixing markup, directives, tables, and punctuation.
+priv fn draw_asciidoc_input(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet: [u8] = "abcXYZ012 \t\n\r=*-_.+|:[](){}<>\"'\\!%^~#`,;/"
+    let len: u64 = t.uint_span(0u64, max_len)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        let idx: u64 = t.pick(alphabet.len())
+        buf.push_byte(alphabet[idx])
+    }
+    bytes_to_str(move buf)
+}
+
+/// Draws arbitrary raw `[u8]` bytes (including invalid UTF-8 sequences) and converts via lossy UTF-8.
+priv fn draw_arbitrary_bytes_str(mut t: std.Tape, max_len: u64) -> str {
+    let len: u64 = t.uint_span(0u64, max_len)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        let b: u8 = t.uint_span(0u64, 255u64).to_u8()
+        raw.push(b)
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+test "property: parse, render_html, docbook, and json are deterministic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src: str = draw_asciidoc_input(mut t, 112u64)
+
+    let d1: Document = parse(src)
+    let d2: Document = parse(src)
+
+    let h1: str = document_to_html(d1, HtmlOptions.default())
+    let h2: str = document_to_html(d2, HtmlOptions.default())
+    assert h1 == h2
+
+    let db1: str = document_to_docbook(d1)
+    let db2: str = document_to_docbook(d2)
+    assert db1 == db2
+    assert is_well_formed_xml_subset(db1)
+
+    let j1: str = document_to_json(d1)
+    let j2: str = document_to_json(d2)
+    assert j1 == j2
+
+    // Output JSON must always decode cleanly under strict RFC 8259 `std.json.decode`.
+    let _v: std.json.Value = std.json.decode<std.json.Value>(j1)?
+    let jb: Vec<u8> = std.bytes.of_str(j1)
+    let cur: std.json.Cursor = std.json.Cursor.new(jb.view_of())
+    assert cur.field("type")?.as_str()? == "document"
+}
+
+test "property: safe HTML mode never emits raw <script> even with passthrough syntax" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let prefix: str = draw_asciidoc_input(mut t, 36u64)
+    let suffix: str = draw_asciidoc_input(mut t, 36u64)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(prefix)
+    buf.push_str("\n++++\n<script>alert(1)</script>\n++++\n")
+    buf.push_str("+++<script>x()</script>+++ pass:[<script>y()</script>] <script>z()</script>\n")
+    buf.push_str(suffix)
+    let src: str = bytes_to_str(move buf)
+
+    let safe_html: str = render_html_safe(src)
+    assert !safe_html.contains("<script>")
+    assert !safe_html.contains("</script>")
+}
+
+test "fuzz: arbitrary raw [u8] streams never trap across parse, html, docbook, and json" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src: str = draw_arbitrary_bytes_str(mut t, 128u64)
+
+    let doc: Document = parse(src)
+    let _h_def: str = document_to_html(doc, HtmlOptions.default())
+    let _h_safe: str = document_to_html(doc, HtmlOptions.safe())
+    let _h_std: str = document_to_html(doc, HtmlOptions.standalone())
+    let db: str = document_to_docbook(doc)
+    assert is_well_formed_xml_subset(db)
+    let j: str = document_to_json(doc)
+    let _v: std.json.Value = std.json.decode<std.json.Value>(j)?
+}
+
+test "fuzz: structured AsciiDoc syntax stress never traps and blocks javascript: URLs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let chunks: [str; 20] = [
+        "= Title\n",
+        "== Section\n",
+        ":a: {b}\n",
+        ":b: {a}\n",
+        "ifdef::a,b[]\n",
+        "ifndef::a+b[]\n",
+        "ifeval::[\"{a}\" == \"1\"]\n",
+        "endif::[]\n",
+        "[source,rust]\n----\nfn f() {} // <1>\n----\n",
+        "|===\n| A | 2+| B\n|===\n",
+        "[WARNING]\n====\nWarn\n====\n",
+        "* [x] item\n+\ncont\n",
+        "term:: desc\n",
+        "<1> callout\n",
+        "link:javascript:alert(1)[x] ",
+        "image::javascript:x[alt]\n",
+        "footnote:[fn] ",
+        "kbd:[Ctrl+C] btn:[OK] menu:A[B > C] ",
+        "+++<script>x</script>+++ ",
+        "<<_section>> ",
+    ]
+    let n_chunks: u64 = t.uint_span(1u64, 20u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..n_chunks {
+        let idx: u64 = t.pick(20u64)
+        buf.push_str(chunks[idx])
+        if t.bool() {
+            buf.push_byte(10u8)
+        }
+    }
+    let src: str = bytes_to_str(move buf)
+    let doc: Document = parse(src)
+    let h_safe: str = document_to_html(doc, HtmlOptions.safe())
+    assert !h_safe.contains("<script>")
+    assert !h_safe.contains("href=\"javascript:")
+    assert !h_safe.contains("src=\"javascript:")
+    let db: str = document_to_docbook(doc)
+    assert is_well_formed_xml_subset(db)
+    let j: str = document_to_json(doc)
+    let _v: std.json.Value = std.json.decode<std.json.Value>(j)?
+}
