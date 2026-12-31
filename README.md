@@ -1,5 +1,9 @@
 # `asciidoc` — Pure Blood Eclipse AsciiDoc Language Parser & Exporters
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/asciidoc@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Independent pure-Blood (`v0.0.26`) implementation of the **Eclipse AsciiDoc Language Specification** (`asciidoc-lang`), providing a conditional preprocessor, document attribute engine, full block & inline AST parser, and **HTML5**, **DocBook 5.0 XML**, and **RFC 8259 JSON** exporters.
 
 ## Highlights
@@ -109,6 +113,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `asciidork-ast` 0.38.0 + `asciidork-parser` 0.38.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`2879140211737477104`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 95-asciidoc Benchmark Workload (Eclipse AsciiDoc Full Document AST Parsing & Structural Extraction)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.704 ms/call | 2.482 ms/call | **Blood 1.46× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2188 KiB | 4680 KiB | -53% |
+| **Native ELF binary** (stripped release) | 488.3 KiB | 2427.4 KiB | -80% |
+| **Release build time** (cold) | 4.6s | 18.7s | 4.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 4.500 ms/call | 3.003 ms/call | Rust 1.50× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 380.0 KiB / **136.6 KiB** | 1683.8 KiB / 568.3 KiB | -76% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 244.8 KiB / **108.6 KiB** | 1140.2 KiB / 437.2 KiB | -75% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (1.08s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.46× faster natively** (`1.704 ms` vs `2.482 ms`) and Rust leads **1.50×** in WASM32 (-75% `Oz` gz), with `0 unsafe`, `caps: []`, -80% native ELF, and -53% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
 
