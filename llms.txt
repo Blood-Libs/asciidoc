@@ -28,3 +28,6 @@
 - `html.blood` (961 LOC, 1 pub fn, 0 pub types)
 - `inline.blood` (1206 LOC, 1 pub fn, 0 pub types)
 - `json.blood` (541 LOC, 2 pub fn, 0 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
