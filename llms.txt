@@ -1,0 +1,30 @@
+# asciidoc (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) AsciiDoc markup language parser, AST, document attributes, admonitions, tables, callouts, and HTML5/DocBook5/JSON exporters
+
+- Version: v0.1.0
+- Package name: asciidoc
+- Install: `blood pkg add github:Blood-Libs/asciidoc@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/asciidoc
+- Docs: https://blood-libs.github.io/asciidoc/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.704 ms vs Rust 2.482 ms (1.46x Rust/Blood)
+- WASM32: Blood 4.500 ms vs Rust 3.003 ms
+- Native ELF: Blood 488.3 KiB vs Rust 2427.4 KiB (-80%)
+- Peak RSS: Blood 2188 KiB vs Rust 4680 KiB (-53%)
+
+## Modules (9 source files, 9444 LOC, 18 pub fn)
+- `asciidoc.blood` (62 LOC, 7 pub fn, 0 pub types)
+- `ast.blood` (631 LOC, 0 pub fn, 27 pub types)
+- `attr.blood` (1120 LOC, 5 pub fn, 1 pub types)
+- `block.blood` (2544 LOC, 0 pub fn, 0 pub types)
+- `docbook.blood` (759 LOC, 2 pub fn, 0 pub types)
+- `error.blood` (489 LOC, 0 pub fn, 11 pub types)
+- `html.blood` (961 LOC, 1 pub fn, 0 pub types)
+- `inline.blood` (1206 LOC, 1 pub fn, 0 pub types)
+- `json.blood` (541 LOC, 2 pub fn, 0 pub types)
